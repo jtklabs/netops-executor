@@ -852,7 +852,10 @@ before copying its database/WAL files. No automatic purge removes rollback histo
 ## PAN-OS upgrades through Panorama
 
 Every firewall operation is a Panorama XML API request with `target=<firewall
-serial>`, so the remote needs HTTPS to Panorama only. By default, software is
+serial>`, except the tech support file: Panorama cannot export it for a managed
+firewall, so it is downloaded from the firewall's own management API (see
+`tech_support` below). With `tech_support: false` the remote needs HTTPS to
+Panorama only. By default, software is
 **pushed from Panorama's software repository** ("Panorama > Device Deployment >
 Software"), so firewalls need no internet access: `request batch software upload
 file <PanOS_<family>-<version>> devices <serial>`. The platform family comes from
@@ -983,7 +986,7 @@ queue is empty.
 | `auto_base_image` | Default true: when changing feature release, first stage the lowest release of the target's feature release that the source offers below the target (base releases are not always `X.Y.0`); without one, install the target directly |
 | `approved_models` | Optional model allowlist matching `show system info` |
 | `stage_only` | Preload: stage images only, ahead of the window; no backups, install, reboot or traffic/HA-health gates. A later full job reuses the staged images |
-| `config_backup`, `tech_support` | Default true: save each member's running configuration XML and a tech support file under `NETOPS_BACKUP_ROOT` (`backup_directory`, default `panos/<serial>`) |
+| `config_backup`, `tech_support` | Default true: save each member's running configuration XML and a tech support file under `NETOPS_BACKUP_ROOT` (`backup_directory`, default `panos/<serial>`). The tech support file comes from each firewall directly: the executor needs HTTPS to its management address (Panorama's `ip-address`, or `management_addresses`) and an HTTP credential profile for it (`firewall_credential_profiles`, or a profile whose `targets` name its serial or address). This is checked before any change; set `tech_support: false` when only Panorama is reachable |
 | `ha_policy.upgrade_order` | `standby_first` (default) or `active_first` |
 | `ha_policy.after_reboot` | `validate_in_service` (default): validate a member its reboot returned to service where it is, and suspend it only if validation fails; `suspend_until_validated` suspends it again first |
 | `ha_policy.disable_preemption` | Default true: disable preemption and commit before the first suspend, then restore and commit after both members validate; false leaves preemption alone |
@@ -1010,8 +1013,9 @@ Steps, in order:
    active/passive pair has one baseline from its active member; active/active
    members and standalone firewalls each have their own. A command that fails, such
    as routes with the Advanced Routing Engine, is recorded as a gap and never compared.
-4. **Backups** of each member to be upgraded: running configuration and tech support
-   file (`type=export&category=tech-support`). Download them with
+4. **Backups** of each member to be upgraded: running configuration through
+   Panorama, and the tech support file (`type=export&category=tech-support`) from
+   the firewall's own API, since Panorama cannot export it. Download them with
    `GET /api/v1/jobs/{id}/artifacts/{name}`.
 5. **Stage** every required image on each member to be upgraded.
 6. **Disable preemption** (`ha_policy.disable_preemption`, default true). Members

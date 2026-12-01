@@ -150,6 +150,33 @@ class Jobs:
         """
         return job_id(self.op(cmd, timeout=timeout))
 
+    def tech_support(self, destination, timeout, wait, clock=time.monotonic):
+        """Generate a tech support file and stream it to destination; return its size.
+
+        Use the firewall's own management API: Panorama does not export a managed firewall's tech
+        support file through target=<serial>."""
+        export = {"type": "export", "category": "tech-support"}
+        job = job_id(self.request(export, timeout=120))
+        deadline = clock() + timeout
+        while True:
+            status = text(
+                self.request({**export, "action": "status", "job-id": str(job)}), "job/status"
+            ).upper()
+            if status == "FIN":
+                break
+            if clock() > deadline:
+                raise PanosError("tech support generation did not finish before timeout")
+            wait(15)
+        size = self.request(
+            {**export, "action": "get", "job-id": str(job)},
+            timeout=timeout,
+            limit=4 * 1024**3,
+            destination=destination,
+        )
+        if not isinstance(size, int) or size == 0:
+            raise PanosError("tech support export returned no file")
+        return size
+
     def command(self, cmd):
         return " ".join(t.strip() for t in self.op(cmd, timeout=120).itertext() if t.strip())[:1000]
 
@@ -366,30 +393,6 @@ class Firewall(Jobs):
     def commit(self):
         """Commit the candidate configuration once and return the commit job ID."""
         return job_id(self.request({"type": "commit", "cmd": COMMIT}, timeout=120))
-
-    def tech_support(self, destination, timeout, wait, clock=time.monotonic):
-        """Generate a tech support file and stream it to destination; return its size."""
-        export = {"type": "export", "category": "tech-support"}
-        job = job_id(self.request(export, timeout=120))
-        deadline = clock() + timeout
-        while True:
-            status = text(
-                self.request({**export, "action": "status", "job-id": str(job)}), "job/status"
-            ).upper()
-            if status == "FIN":
-                break
-            if clock() > deadline:
-                raise PanosError("tech support generation did not finish before timeout")
-            wait(15)
-        size = self.request(
-            {**export, "action": "get", "job-id": str(job)},
-            timeout=timeout,
-            limit=4 * 1024**3,
-            destination=destination,
-        )
-        if not isinstance(size, int) or size == 0:
-            raise PanosError("tech support export returned no file")
-        return size
 
     def system_info(self):
         system = self.op(SYSTEM_INFO).find("system")

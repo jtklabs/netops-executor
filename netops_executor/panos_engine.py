@@ -275,6 +275,8 @@ class PanosRunner(StepRunner):
                 raise PanosError(
                     "Panorama did not report the platform family of " + serial + "; set software_family"
                 )
+        if r.tech_support and not r.stage_only and info["sw_version"] != r.target_version:
+            self.check_direct(serial)
         if not firewall.chassis_ready():
             raise PanosError(serial + " chassis is not ready")
         self.wait_for_jobs(firewall)
@@ -502,7 +504,8 @@ class PanosRunner(StepRunner):
                 self.checkpoint()
                 self.wait(seconds)
 
-            firewall.tech_support(path, r.tech_support_timeout, wait, self.clock)
+            # Panorama cannot export it for a managed firewall: fetch it from the firewall directly.
+            self.direct(serial).tech_support(path, r.tech_support_timeout, wait, self.clock)
             self.artifact(serial, "tech_support", path)
 
     def wait_job(self, job_id, timeout, label, cancellable, node, serial=None):
@@ -645,8 +648,36 @@ class PanosRunner(StepRunner):
             self.event("software_upload_completed", serial=serial, version=version, job=job_id)
         return needed
 
+    def check_direct(self, serial):
+        """The tech support file comes from the firewall's own management API (Panorama cannot export
+        it), so prove that connection works before anything changes."""
+        address = self.member(serial)["address"]
+        hint = (
+            "; give an HTTP credential profile for the firewall (firewall_credential_profiles, or a "
+            "profile whose targets name its serial or address), or set tech_support false"
+        )
+        if not address:
+            raise PanosError(
+                "the tech support file is downloaded from " + serial + " directly, but Panorama reported no "
+                "management address; set management_addresses" + hint
+            )
+        try:
+            self.direct(serial).connect()
+        except PanosError as exc:
+            raise PanosError(
+                "the tech support file is downloaded from "
+                + serial
+                + " directly at "
+                + address
+                + ", which failed ("
+                + str(exc)
+                + ")"
+                + hint
+            ) from None
+        self.event("firewall_direct_access_checked", serial=serial, address=address)
+
     def direct(self, serial):
-        """Client for one firewall's own management API, used to upload images from this remote."""
+        """Client for one firewall's own management API: executor image uploads and tech support files."""
         if serial not in self.direct_clients:
             address = self.member(serial)["address"]
             host = "[" + address + "]" if ":" in address else address

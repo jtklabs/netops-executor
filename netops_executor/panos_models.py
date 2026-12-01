@@ -167,10 +167,15 @@ class PanosUpgradeRequest(ScheduledRequest):
     )
     management_addresses: dict[str, str] = Field(
         default_factory=dict,
-        description="Firewall management address per serial for executor uploads; default Panorama's ip-address",
+        description="Firewall management address per serial, for executor uploads and tech support files; "
+        "default Panorama's ip-address",
     )
     firewall_credential_profiles: list[Name] | None = Field(
-        default=None, min_length=1, max_length=10, description="HTTP API key profiles for executor uploads"
+        default=None,
+        min_length=1,
+        max_length=10,
+        description="HTTP API key profiles for the firewalls' own management API (executor uploads and tech "
+        "support files); default profiles whose targets name the serial or address",
     )
     panorama_download: bool = Field(
         default=True,
@@ -189,7 +194,11 @@ class PanosUpgradeRequest(ScheduledRequest):
     )
     config_backup: bool = True
     tech_support: bool = Field(
-        default=True, description="Save a tech support file from each member before changes."
+        default=True,
+        description="Save a tech support file from each member before changes. Panorama cannot export it for "
+        "a managed firewall, so it is downloaded from the firewall's own management API: the executor needs "
+        "HTTPS to each firewall and an HTTP credential profile for it (checked before any change). Set false "
+        "when only Panorama is reachable.",
     )
     backup_directory: str | None = Field(default=None, max_length=240)
     validation_policy: PanosValidationPolicy = Field(default_factory=PanosValidationPolicy)

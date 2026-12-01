@@ -38,6 +38,7 @@ class FakeFirewall:
         self.sha = {}
         self.import_status = 200
         self.corrupt = False
+        self.direct_exports = 0
         self.sync_enabled, self.sync_override = "yes", None
         self.installed = None
         self.jobs = {}
@@ -361,6 +362,13 @@ class FakePanorama:
             )
         if request.method == "GET":
             return httpx.Response(200, text='<response status="success"><result/></response>')
+        if form.get("type") == ["export"]:
+            # The tech support file comes from the firewall's own API.
+            fw.direct_exports += 1
+            body = fw.handle_form({k: v[0] for k, v in form.items()})
+            if isinstance(body, bytes):
+                return httpx.Response(200, content=body, headers={"content-type": "application/octet-stream"})
+            return httpx.Response(200, text=f'<response status="success"><result>{body}</result></response>')
         assert request.url.params["type"] == "import" and request.url.params["category"] == "software"
         filename = re.search(rb'filename="([^"]+)"', request.content).group(1).decode()
         payload = request.content.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
@@ -384,6 +392,12 @@ class FakePanorama:
                 text='<response status="success"><result><sw-version>11.1.4</sw-version></result></response>',
             )
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+        if form["type"] == "export" and "target" in form:
+            # Panorama does not export a managed firewall's tech support file.
+            return httpx.Response(
+                200,
+                text='<response status="error"><msg><line>export is not supported</line></msg></response>',
+            )
         body = (self.firewalls[form["target"]] if "target" in form else self).handle_form(form)
         if body is None or isinstance(body, tuple):
             detail = body[1] if body else "operation failed"
@@ -401,6 +415,17 @@ def panorama(settings, store, monkeypatch):
     vault = vault_for(settings, store)
     vault.put(
         "panorama-key", Credential(kind="http", scheme="header", header="X-PAN-KEY", token="panorama-secret")
+    )
+    # The firewalls' own API key, for tech support files (Panorama cannot export them).
+    vault.put(
+        "firewall-key",
+        Credential(
+            kind="http",
+            scheme="header",
+            header="X-PAN-KEY",
+            token="firewall-secret",
+            targets=["0079510001", "0079510002", "0079510003", "0079510004"],
+        ),
     )
     settings.http_targets["panorama"] = HTTPTarget(
         id="panorama",
@@ -474,7 +499,8 @@ def test_standalone_push_from_panorama_without_firewall_internet(settings, store
     assert artifacts["config"].read_bytes().startswith(b"<config")
     assert artifacts["tech_support"].read_bytes() == b"tech-support-archive"
     assert all(oct(p.stat().st_mode & 0o777) == "0o600" for p in artifacts.values())
-    assert job["credential_summary"]["profiles_used"] == ["panorama-key"]
+    assert job["credential_summary"]["profiles_used"] == ["panorama-key", "firewall-key"]
+    assert fw.direct_exports == 3  # generate, status and download, all on the firewall itself
     client = TestClient(create_app(settings), headers={"Authorization": "Bearer " + settings.token})
     name = next(a["name"] for a in job["result"]["artifacts"] if a["kind"] == "tech_support")
     assert client.get(f"/api/v1/jobs/{job['id']}/artifacts/{name}").content == b"tech-support-archive"
@@ -1141,3 +1167,28 @@ def test_executor_generates_the_firewall_api_key_from_saved_credentials(settings
     fw.software[TARGET], fw.version, fw.installed = False, "10.2.9-h1", None
     job = run(settings, store, fw.serial, software_source="executor", images=[image], tech_support=False)
     assert job["status"] == "failed" and "rejected every eligible" in job["result"]["error"]
+
+
+def test_tech_support_needs_the_firewall_directly_and_is_checked_before_any_change(settings, store, panorama):
+    # Only Panorama's key: Panorama cannot export a managed firewall's tech support file.
+    Vault(store, settings.credential_key_file).put(
+        "firewall-key", Credential(kind="http", token="x", enabled=False)
+    )
+    fw = panorama.add(FakeFirewall("0079510001"))
+    job = run(settings, store, fw.serial)
+    assert job["status"] == "failed"
+    error = job["result"]["error"]
+    assert "tech support file is downloaded from 0079510001 directly at 198.51.100.11" in error
+    assert "firewall_credential_profiles" in error and "tech_support false" in error
+    assert fw.writes == [] and panorama.writes == [] and fw.direct_exports == 0
+
+
+def test_without_tech_support_only_panorama_is_needed(settings, store, panorama):
+    Vault(store, settings.credential_key_file).put(
+        "firewall-key", Credential(kind="http", token="x", enabled=False)
+    )
+    fw = panorama.add(FakeFirewall("0079510001"))
+    job = run(settings, store, fw.serial, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    assert job["credential_summary"]["profiles_used"] == ["panorama-key"]
+    assert not any(a["kind"] == "tech_support" for a in job["result"]["artifacts"])
