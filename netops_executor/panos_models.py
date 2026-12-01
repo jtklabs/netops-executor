@@ -198,7 +198,13 @@ class PanosUpgradeRequest(ScheduledRequest):
         description="Save a tech support file from each member before changes. Panorama cannot export it for "
         "a managed firewall, so it is downloaded from the firewall's own management API: the executor needs "
         "HTTPS to each firewall and an HTTP credential profile for it (checked before any change). Set false "
-        "when only Panorama is reachable.",
+        "when only Panorama is reachable, or set tech_support_best_effort.",
+    )
+    tech_support_best_effort: bool = Field(
+        default=False,
+        description="Try to save the tech support file, but if it cannot be collected, carry on with the "
+        "upgrade: including a firewall the executor cannot reach directly: the job records why in result.tech_support_skipped and completes with warnings. False (the "
+        "default) fails the job instead. No effect when tech_support is false.",
     )
     backup_directory: str | None = Field(default=None, max_length=240)
     validation_policy: PanosValidationPolicy = Field(default_factory=PanosValidationPolicy)

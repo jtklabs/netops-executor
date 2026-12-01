@@ -27,7 +27,7 @@ from .panos import (
     repository_upload,
 )
 from .panos_models import PanosUpgradeRequest, feature_release, version_key
-from .ssh import SSH, digest
+from .ssh import SSH, DeviceError, digest
 from .stepped import StepRunner
 
 TRAFFIC_CATEGORIES = ("interfaces", "routes", "bgp_peers", "ipsec_tunnels", "sessions", "arp")
@@ -276,7 +276,12 @@ class PanosRunner(StepRunner):
                     "Panorama did not report the platform family of " + serial + "; set software_family"
                 )
         if r.tech_support and not r.stage_only and info["sw_version"] != r.target_version:
-            self.check_direct(serial)
+            try:
+                self.check_direct(serial)
+            except PanosError as exc:
+                if not r.tech_support_best_effort:
+                    raise
+                self.skip_tech_support(serial, str(exc))
         if not firewall.chassis_ready():
             raise PanosError(serial + " chassis is not ready")
         self.wait_for_jobs(firewall)
@@ -493,7 +498,8 @@ class PanosRunner(StepRunner):
                 stream.flush()
                 os.fsync(stream.fileno())
             self.artifact(serial, "config", path, "panos-running-config-xml")
-        if r.tech_support:
+        # Skipped already when the precheck could not reach the firewall (tech_support_best_effort).
+        if r.tech_support and serial not in self.result.get("tech_support_skipped", {}):
             self.event("tech_support_backup_started", serial=serial)
             path = directory / (prefix + "-techsupport.tgz")
 
@@ -504,9 +510,16 @@ class PanosRunner(StepRunner):
                 self.checkpoint()
                 self.wait(seconds)
 
-            # Panorama cannot export it for a managed firewall: fetch it from the firewall directly.
-            self.direct(serial).tech_support(path, r.tech_support_timeout, wait, self.clock)
-            self.artifact(serial, "tech_support", path)
+            def collect():
+                # Panorama cannot export it for a managed firewall: fetch it from the firewall directly.
+                try:
+                    self.direct(serial).tech_support(path, r.tech_support_timeout, wait, self.clock)
+                except PanosError:
+                    path.unlink(missing_ok=True)  # never keep a partial download
+                    raise
+                self.artifact(serial, "tech_support", path)
+
+            self.collect_tech_support(serial, collect)
 
     def wait_job(self, job_id, timeout, label, cancellable, node, serial=None):
         deadline = self.clock() + timeout
@@ -647,6 +660,25 @@ class PanosRunner(StepRunner):
             self.member(serial)["software"]["uploaded"].append(version)
             self.event("software_upload_completed", serial=serial, version=version, job=job_id)
         return needed
+
+    def warnings(self):
+        return bool(self.result.get("tech_support_skipped"))
+
+    def skip_tech_support(self, serial, reason):
+        """Record a tech support file not collected under tech_support_best_effort."""
+        self.result.setdefault("tech_support_skipped", {})[serial] = reason[:500]
+        self.event("tech_support_skipped", serial=serial, reason=reason[:500])
+
+    def collect_tech_support(self, serial, action):
+        """With tech_support_best_effort, a failed collection is recorded and the upgrade carries on
+        (the job then completes with warnings); otherwise it fails the job. Cancellation and lost
+        ownership are never swallowed."""
+        try:
+            action()
+        except (DeviceError, PanosError) as exc:
+            if not self.request.tech_support_best_effort:
+                raise
+            self.skip_tech_support(serial, str(exc) or type(exc).__name__)
 
     def check_direct(self, serial):
         """The tech support file comes from the firewall's own management API (Panorama cannot export

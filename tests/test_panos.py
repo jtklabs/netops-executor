@@ -39,6 +39,7 @@ class FakeFirewall:
         self.import_status = 200
         self.corrupt = False
         self.direct_exports = 0
+        self.tech_support_fails = False
         self.sync_enabled, self.sync_override = "yes", None
         self.installed = None
         self.jobs = {}
@@ -365,6 +366,11 @@ class FakePanorama:
         if form.get("type") == ["export"]:
             # The tech support file comes from the firewall's own API.
             fw.direct_exports += 1
+            if fw.tech_support_fails:
+                return httpx.Response(
+                    200,
+                    text='<response status="error"><msg><line>tech support failed</line></msg></response>',
+                )
             body = fw.handle_form({k: v[0] for k, v in form.items()})
             if isinstance(body, bytes):
                 return httpx.Response(200, content=body, headers={"content-type": "application/octet-stream"})
@@ -1192,3 +1198,31 @@ def test_without_tech_support_only_panorama_is_needed(settings, store, panorama)
     assert job["status"] == "succeeded", job["result"]
     assert job["credential_summary"]["profiles_used"] == ["panorama-key"]
     assert not any(a["kind"] == "tech_support" for a in job["result"]["artifacts"])
+
+
+def test_best_effort_tech_support_carries_on_when_the_firewall_is_unreachable(settings, store, panorama):
+    Vault(store, settings.credential_key_file).put(
+        "firewall-key", Credential(kind="http", token="x", enabled=False)
+    )
+    fw = panorama.add(FakeFirewall("0079510001"))
+    job = run(settings, store, fw.serial, tech_support_best_effort=True)
+    assert job["status"] == "completed_with_warnings", job["result"]
+    assert fw.writes == ["install " + TARGET, "restart"]
+    assert "downloaded from 0079510001 directly" in job["result"]["tech_support_skipped"][fw.serial]
+    assert not any(a["kind"] == "tech_support" for a in job["result"]["artifacts"])
+    assert any(a["kind"] == "config" for a in job["result"]["artifacts"])
+
+
+@pytest.mark.parametrize("best_effort", [True, False])
+def test_a_failed_tech_support_download_follows_the_flag(settings, store, panorama, best_effort):
+    fw = panorama.add(FakeFirewall("0079510001"))
+    fw.tech_support_fails = True
+    job = run(settings, store, fw.serial, tech_support_best_effort=best_effort)
+    if best_effort:
+        assert job["status"] == "completed_with_warnings", job["result"]
+        assert fw.writes == ["install " + TARGET, "restart"]
+        assert fw.serial in job["result"]["tech_support_skipped"]
+    else:
+        assert job["status"] == "failed" and fw.writes == []
+    # No partial tech support file is left behind either way.
+    assert not list(settings.backup_root.rglob("*techsupport*"))
