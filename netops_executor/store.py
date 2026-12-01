@@ -23,6 +23,9 @@ UPGRADE_KINDS = (
 )
 
 
+# Request fields renamed since a job was saved: earlier name -> current name.
+RENAMED_FLAGS = {"cleanup_images": "clean_old_images", "remove_inactive": "clean_old_images"}
+
 # Statuses that end a job or wait for the caller; entering one queues a webhook delivery.
 WEBHOOK_STATUSES = (
     "succeeded",
@@ -175,6 +178,21 @@ class Store:
             for column in ("queues", "version"):
                 if column not in worker_columns:
                     db.execute(f"ALTER TABLE workers ADD COLUMN {column} TEXT")
+            # 0.32.0 named every platform's image cleanup flag clean_old_images. Saved jobs carry
+            # the earlier names, and a worker validating one would refuse the unknown field.
+            for row in db.execute(
+                "SELECT id, request FROM jobs WHERE request LIKE '%\"cleanup_images\"%' "
+                "OR request LIKE '%\"remove_inactive\"%'"
+            ).fetchall():
+                request = json.loads(row["request"])
+                renamed = {RENAMED_FLAGS.get(key, key): value for key, value in request.items()}
+                if renamed != request:
+                    # Submitted jobs are saved with sorted keys, which an idempotent retry compares.
+                    ordered = list(request) == sorted(request)
+                    db.execute(
+                        "UPDATE jobs SET request=? WHERE id=?",
+                        (json.dumps(renamed, sort_keys=ordered), row["id"]),
+                    )
             from .metrics import initialize_metrics
 
             initialize_metrics(db)

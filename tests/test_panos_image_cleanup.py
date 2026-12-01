@@ -165,37 +165,57 @@ def test_the_target_release_base_stays_even_when_another_source_stages_nothing()
     assert kept["11.1.2"] == "base image of the target release" and old == ["11.1.4"]
 
 
-@pytest.mark.parametrize("platform", ["f5", "iosxe", "panos"])
-def test_every_platform_takes_the_same_flag_and_its_earlier_name(platform):
+IOSXE = {
+    "device": "192.0.2.41",
+    "target_version": "17.12.6",
+    "allowed_source_versions": ["17.9.5"],
+    "image": {"name": "cat9k_iosxe.17.12.06.SPA.bin", "sha256": "0" * 64},
+}
+F5 = {"device": "lab", "allowed_source_versions": ["16.1.5"]}
+
+
+def models():
     from netops_executor.iosxe_models import IosxeUpgradeRequest
     from netops_executor.models import JobRequest
 
-    model, required, earlier, default = {
-        "f5": (JobRequest, {"device": "lab", "allowed_source_versions": ["16.1.5"]}, "cleanup_images", False),
-        "iosxe": (
-            IosxeUpgradeRequest,
-            {
-                "device": "192.0.2.41",
-                "target_version": "17.12.6",
-                "allowed_source_versions": ["17.9.5"],
-                "image": {"name": "cat9k_iosxe.17.12.06.SPA.bin", "sha256": "0" * 64},
-            },
-            "remove_inactive",
-            True,
-        ),
+    return {
+        "f5": (JobRequest, F5, "cleanup_images", False),
+        "iosxe": (IosxeUpgradeRequest, IOSXE, "remove_inactive", True),
         "panos": (
             PanosUpgradeRequest,
             {"serial": "0079510001", "target_version": TARGET, "allowed_source_versions": ["10.2.9-h1"]},
             None,
             False,
         ),
-    }[platform]
+    }
+
+
+@pytest.mark.parametrize("platform", ["f5", "iosxe", "panos"])
+def test_every_platform_uses_the_one_flag_name(platform):
+    model, required, earlier, default = models()[platform]
     assert model.model_validate(required).clean_old_images is default
-    for name in filter(None, ("clean_old_images", earlier)):
-        request = model.model_validate({**required, name: not default})
-        assert request.clean_old_images is not default
-        # Stored and echoed under the one name.
-        dumped = request.model_dump(mode="json")
-        assert dumped["clean_old_images"] is not default and (earlier is None or earlier not in dumped)
-        assert model.model_validate(dumped).clean_old_images is not default
+    assert model.model_validate({**required, "clean_old_images": not default}).clean_old_images is not default
     assert "clean_old_images" in model.model_json_schema()["properties"]
+    if earlier:
+        with pytest.raises(ValueError, match=earlier):
+            model.model_validate({**required, earlier: not default})
+
+
+def test_jobs_saved_under_an_earlier_name_are_renamed_when_the_store_opens(settings, store):
+    from netops_executor.store import Store
+
+    saved = {}
+    for platform, kind in (("f5", "upgrade"), ("iosxe", "iosxe_upgrade")):
+        model, required, earlier, default = models()[platform]
+        current = model.model_validate(required).model_dump(mode="json")
+        before = {(earlier if k == "clean_old_images" else k): v for k, v in current.items()}
+        job = store.submit(before, "device:" + current["device"], "retry-" + platform, kind=kind)
+        saved[platform] = (job["id"], model, current, kind)
+    reopened = Store(store.path)
+    for platform, (job_id, model, current, kind) in saved.items():
+        request = reopened.get(job_id)["request"]
+        assert "cleanup_images" not in request and "remove_inactive" not in request
+        assert model.model_validate(request).clean_old_images is current["clean_old_images"]
+        # An idempotent retry with the current name still finds the saved job.
+        again = reopened.submit(current, "device:" + current["device"], "retry-" + platform, kind=kind)
+        assert again["id"] == job_id

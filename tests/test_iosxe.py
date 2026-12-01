@@ -370,7 +370,7 @@ def test_removed_lines_marked_critical_open_a_gate_and_accept_continues(settings
         (lambda s: s.summary.update(pending=True), {}, "uncommitted changes"),
         (lambda s: s.summary.update(committed={"1": SOURCE}), {}, "committed image cannot be confirmed"),
         (lambda s: s.models.update({"2": "C9200-48P"}), {}, "one supported family"),
-        (lambda s: setattr(s, "free", 1000), {"remove_inactive": False}, "insufficient flash"),
+        (lambda s: setattr(s, "free", 1000), {"clean_old_images": False}, "insufficient flash"),
         (
             lambda s: s.summary.update(inactive=True),
             {"clean_old_images": False},

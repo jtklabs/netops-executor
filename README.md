@@ -549,7 +549,7 @@ Inventory/HTTP target defaults may restrict the eligible profiles for a target.
 | `approved_models` | Optional allowlist matching marketing name or platform ID |
 | `license_check_date` | Optional minimum license service-check date, `YYYY-MM-DD` |
 | `minimum_free_bytes` | Required free reserve on image filesystem; default 1,500,000,000 bytes |
-| `clean_old_images` | Opt-in deletion of catalogued old installers, excluding requested images and the base image a requested hotfix needs, if space is insufficient. Also accepted under its earlier name, `cleanup_images` |
+| `clean_old_images` | Opt-in deletion of catalogued old installers, excluding requested images and the base image a requested hotfix needs, if space is insufficient |
 | `install_timeout` | Per-image install and configuration-copy timeout; default 3600 seconds |
 | `reboot_timeout` | Verified reboot timeout; default 900 seconds |
 | `validation_timeout` | Bounded validation window; default 600, maximum 86400 seconds |
@@ -890,15 +890,18 @@ before copying its database/WAL files. No automatic purge removes rollback histo
 ## Old image cleanup (`clean_old_images`)
 
 Every upgrade type that can delete old software images uses the same request flag,
-`clean_old_images`, in single jobs and in batch `defaults` or `overrides`. Each platform
-keeps its earlier default, and its earlier flag name is still accepted, so existing
-payloads behave as before. The image a device runs is never deleted.
+`clean_old_images`, in single jobs and in batch `defaults` or `overrides`. The image a
+device runs is never deleted.
 
-| Platform | Default | What `clean_old_images: true` deletes | Earlier name |
-| --- | --- | --- | --- |
-| F5 BIG-IP | false | Catalogued old installers, only when the image filesystem is short of space; never the requested images or the base image a requested hotfix needs | `cleanup_images` |
-| Cisco IOS XE | true | `install remove inactive` (inactive packages and unused `.bin` files) before the copy, when inactive packages exist or flash is short. False refuses an upgrade while inactive packages exist | `remove_inactive` |
-| PAN-OS | false | Every downloaded image except the running one, its feature release's base image, the target's base image and the images the job stages; before staging, and on a member already on the target too | (new) |
+| Platform | Default | What `clean_old_images: true` deletes |
+| --- | --- | --- |
+| F5 BIG-IP | false | Catalogued old installers, only when the image filesystem is short of space; never the requested images or the base image a requested hotfix needs |
+| Cisco IOS XE | true | `install remove inactive` (inactive packages and unused `.bin` files) before the copy, when inactive packages exist or flash is short. False refuses an upgrade while inactive packages exist |
+| PAN-OS | false | Every downloaded image except the running one, its feature release's base image, the target's base image and the images the job stages; before staging, and on a member already on the target too |
+
+Before 0.32.0 the F5 flag was `cleanup_images` and the IOS XE flag `remove_inactive`. Those
+names are now refused (HTTP 422); jobs already saved under them are renamed when the
+service starts, so queued, scheduled and held jobs still run as submitted.
 
 Arista EOS, Cisco 2960-X, FortiGate and Opengear upgrades do not delete old images yet;
 they take the same flag name when they do.
@@ -1322,7 +1325,7 @@ family has its own image package.
 | `tech_support` | Default true: save `show tech-support` under `NETOPS_BACKUP_ROOT` (`iosxe/<device>`). The running configuration is always saved there, because validation compares with it |
 | `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade; false stops instead |
 | `save_after_validation` | Default true: `write memory` after validation, so startup-config uses the new release's syntax. Skipped when configuration lines were removed |
-| `clean_old_images` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy. False refuses an upgrade while inactive packages exist. Also accepted under its earlier name, `remove_inactive` |
+| `clean_old_images` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy. False refuses an upgrade while inactive packages exist |
 | `allow_bundle_conversion` | Default false: a BUNDLE-mode switch stops; true lets the install convert it to INSTALL mode |
 | `config_policy` | How the post-upgrade configuration is compared (below) |
 | `minimum_free_bytes` | Flash kept free on every member beyond the image, for package expansion; default 1,500,000,000 |

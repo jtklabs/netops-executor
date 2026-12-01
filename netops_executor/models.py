@@ -3,7 +3,6 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from pydantic import (
-    AliasChoices,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -173,10 +172,8 @@ class JobRequest(ScheduledRequest):
     minimum_free_bytes: int = Field(default=1500000000, ge=0)
     clean_old_images: bool = Field(
         default=False,
-        validation_alias=AliasChoices("clean_old_images", "cleanup_images"),
         description="When the image filesystem is short of space, delete catalogued old installers, "
-        "excluding the requested images and the base image a requested hotfix needs. Also accepted as "
-        "cleanup_images.",
+        "excluding the requested images and the base image a requested hotfix needs.",
     )
     stage_only: bool = Field(
         default=False,
