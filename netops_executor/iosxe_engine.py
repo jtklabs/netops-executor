@@ -255,9 +255,9 @@ class IosxeRunner(StepRunner):
                 if have is None and free < size + r.minimum_free_bytes
             ]
 
-        if summary["inactive"] and not r.remove_inactive and not r.stage_only:
-            raise DeviceError("inactive install packages are present and remove_inactive is false")
-        if r.remove_inactive and not summary["pending"] and (summary["inactive"] or short(flash)):
+        if summary["inactive"] and not r.clean_old_images and not r.stage_only:
+            raise DeviceError("inactive install packages are present and clean_old_images is false")
+        if r.clean_old_images and not summary["pending"] and (summary["inactive"] or short(flash)):
             # Also deletes unused .bin files, a preloaded image among them; so it runs before the copy.
             self.event("remove_inactive_started")
             self.ios.remove_inactive(

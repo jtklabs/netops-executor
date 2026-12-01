@@ -188,6 +188,13 @@ class PanosUpgradeRequest(ScheduledRequest):
     )
     allowed_source_versions: list[PanosVersion] = Field(min_length=1, max_length=200)
     approved_models: list[str] = Field(default_factory=list, max_length=100)
+    clean_old_images: bool = Field(
+        default=False,
+        description="Delete downloaded PAN-OS images each firewall no longer needs before new ones are staged. "
+        "Kept: the running image and its feature release's base image (so the firewall can go back), the "
+        "target's base image, and the images this job stages. A firewall already on the target is cleaned "
+        "the same way. A delete PAN-OS refuses is reported and the job completes with warnings.",
+    )
     stage_only: bool = Field(
         default=False,
         description="Preload: stage images ahead of the maintenance window; no backups, install or reboot, and no traffic or HA-health gates.",
@@ -245,6 +252,8 @@ class PanosUpgradeRequest(ScheduledRequest):
         steps = ["discover_ha", "prevalidate"]
         if (self.config_backup or self.tech_support) and not self.stage_only:
             steps += ["backup"]
+        if self.clean_old_images:
+            steps += ["clean_old_images"]
         if self.software_source == "panorama":
             steps += ["panorama_repository", "upload_to_firewall"]
         elif self.software_source == "executor":

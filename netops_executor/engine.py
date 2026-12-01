@@ -321,7 +321,7 @@ class Runner:
                     if not local.is_file() or digest(local) != image.sha256:
                         raise DeviceError("local image missing or SHA-256 mismatch: " + image.name)
                     if self.device.free_bytes() < local.stat().st_size + request.minimum_free_bytes:
-                        if request.cleanup_images:
+                        if request.clean_old_images:
                             self.cleanup_images(request)
                         if self.device.free_bytes() < local.stat().st_size + request.minimum_free_bytes:
                             raise DeviceError("insufficient image filesystem space and reserve")
@@ -413,7 +413,7 @@ class Runner:
             self.event("install_already_complete", image=final.name, volume=request.target_volume)
             return
         if self.device.free_bytes() < request.minimum_free_bytes:
-            if request.cleanup_images:
+            if request.clean_old_images:
                 self.cleanup_images(request)
             if self.device.free_bytes() < request.minimum_free_bytes:
                 raise DeviceError("image filesystem reserve is below minimum_free_bytes")

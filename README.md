@@ -549,7 +549,7 @@ Inventory/HTTP target defaults may restrict the eligible profiles for a target.
 | `approved_models` | Optional allowlist matching marketing name or platform ID |
 | `license_check_date` | Optional minimum license service-check date, `YYYY-MM-DD` |
 | `minimum_free_bytes` | Required free reserve on image filesystem; default 1,500,000,000 bytes |
-| `cleanup_images` | Opt-in deletion of catalogued old installers, excluding requested images and the base image a requested hotfix needs, if space is insufficient |
+| `clean_old_images` | Opt-in deletion of catalogued old installers, excluding requested images and the base image a requested hotfix needs, if space is insufficient. Also accepted under its earlier name, `cleanup_images` |
 | `install_timeout` | Per-image install and configuration-copy timeout; default 3600 seconds |
 | `reboot_timeout` | Verified reboot timeout; default 900 seconds |
 | `validation_timeout` | Bounded validation window; default 600, maximum 86400 seconds |
@@ -624,7 +624,7 @@ takes no snapshot, UCS or traffic baseline, checks no HA health and reserves onl
 unit itself, so both members of a pair can preload in the same wave. If
 `allowed_source_versions` or `approved_models` are set, they are enforced. Each image is
 skipped if it is already there with the right SHA-256; otherwise the job checks space
-(`minimum_free_bytes`, optionally `cleanup_images`), uploads, verifies the SHA-256 on the
+(`minimum_free_bytes`, optionally `clean_old_images`), uploads, verifies the SHA-256 on the
 device, renames the file and waits for the BIG-IP software catalog to verify its
 signature, version and build. A preload never ends `recovery_required`: an upload writes
 only a hidden partial file, which is removed on failure or cancellation. The later
@@ -887,6 +887,22 @@ carry later configuration changes back. Keep database, backups and keyring as a
 recovery set. Back up SQLite with its online backup API, or stop all processes
 before copying its database/WAL files. No automatic purge removes rollback history.
 
+## Old image cleanup (`clean_old_images`)
+
+Every upgrade type that can delete old software images uses the same request flag,
+`clean_old_images`, in single jobs and in batch `defaults` or `overrides`. Each platform
+keeps its earlier default, and its earlier flag name is still accepted, so existing
+payloads behave as before. The image a device runs is never deleted.
+
+| Platform | Default | What `clean_old_images: true` deletes | Earlier name |
+| --- | --- | --- | --- |
+| F5 BIG-IP | false | Catalogued old installers, only when the image filesystem is short of space; never the requested images or the base image a requested hotfix needs | `cleanup_images` |
+| Cisco IOS XE | true | `install remove inactive` (inactive packages and unused `.bin` files) before the copy, when inactive packages exist or flash is short. False refuses an upgrade while inactive packages exist | `remove_inactive` |
+| PAN-OS | false | Every downloaded image except the running one, its feature release's base image, the target's base image and the images the job stages; before staging, and on a member already on the target too | (new) |
+
+Arista EOS, Cisco 2960-X, FortiGate and Opengear upgrades do not delete old images yet;
+they take the same flag name when they do.
+
 ## PAN-OS upgrades through Panorama
 
 Every firewall operation is a Panorama XML API request with `target=<firewall
@@ -1024,6 +1040,7 @@ queue is empty.
 | `auto_base_image` | Default true: when changing feature release, first stage the lowest release of the target's feature release that the source offers below the target (base releases are not always `X.Y.0`); without one, install the target directly |
 | `approved_models` | Optional model allowlist matching `show system info` |
 | `stage_only` | Preload: stage images only, ahead of the window; no backups, install, reboot or traffic/HA-health gates. A later full job reuses the staged images |
+| `clean_old_images` | Default false. Delete downloaded PAN-OS images each member no longer needs, through Panorama (`delete software version`), just before new images are staged, which also frees the space for them. Kept: the running image and its feature release's base image, so the firewall can go back; the target's base image; and every image the job stages. A member already on the target is cleaned the same way, so `stage_only` with the version firewalls already run is a cleanup on its own. `result.members.<serial>.image_cleanup` lists `kept` (with the reason), `deleted` and `not_deleted`; a delete PAN-OS refuses, or a firewall that lists no software, completes the job with warnings and never stops the upgrade. The same flag name is used for every platform that cleans images |
 | `config_backup`, `tech_support` | Default true: save each member's running configuration XML and a tech support file under `NETOPS_BACKUP_ROOT` (`backup_directory`, default `panos/<serial>`). The tech support file comes from each firewall directly: the executor needs HTTPS to its management address (Panorama's `ip-address`, or `management_addresses`) and an HTTP credential profile for it (`firewall_credential_profiles`, or a profile whose `targets` name its serial or address). This is checked before any change; set `tech_support: false` when only Panorama is reachable, or `tech_support_best_effort` to try it anyway |
 | `tech_support_best_effort` | Default false. Try to save the tech support file, but carry on with the upgrade if it cannot be collected (including a firewall the executor cannot reach directly): `result.tech_support_skipped` says why for each firewall, and the job completes with warnings. With false, a failed collection fails the job before any change |
 | `ha_policy.upgrade_order` | `standby_first` (default) or `active_first` |
@@ -1056,7 +1073,9 @@ Steps, in order:
    Panorama, and the tech support file (`type=export&category=tech-support`) from
    the firewall's own API, since Panorama cannot export it. Download them with
    `GET /api/v1/jobs/{id}/artifacts/{name}`.
-5. **Stage** every required image on each member to be upgraded.
+5. **Stage** every required image on each member to be upgraded. With
+   `clean_old_images`, images the member no longer needs are deleted first (see the
+   table above), and the listing is read again to confirm each delete.
 6. **Disable preemption** (`ha_policy.disable_preemption`, default true). Members
    whose HA state reports preemptive `yes` get `preemptive no` in their local HA
    election settings, committed and read back. With the flag false, preemption is
@@ -1299,11 +1318,11 @@ family has its own image package.
 | `allowed_source_versions` | Required running-release allowlist; a stack already on the target in INSTALL mode only validates |
 | `approved_models` | Optional exact `show version` model allowlist (3650/3850 `show version` omits the -L/-S/-E license suffix) |
 | `peers` | Inventory IDs or IPs reserved for the whole job, so HSRP partners or redundant uplink switches never reload at the same time |
-| `stage_only` | Preload: copy and verify the image only (with `remove_inactive` when needed); no backups, saves, boot changes or install |
+| `stage_only` | Preload: copy and verify the image only (with `clean_old_images` when needed); no backups, saves, boot changes or install |
 | `tech_support` | Default true: save `show tech-support` under `NETOPS_BACKUP_ROOT` (`iosxe/<device>`). The running configuration is always saved there, because validation compares with it |
 | `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade; false stops instead |
 | `save_after_validation` | Default true: `write memory` after validation, so startup-config uses the new release's syntax. Skipped when configuration lines were removed |
-| `remove_inactive` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy |
+| `clean_old_images` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy. False refuses an upgrade while inactive packages exist. Also accepted under its earlier name, `remove_inactive` |
 | `allow_bundle_conversion` | Default false: a BUNDLE-mode switch stops; true lets the install convert it to INSTALL mode |
 | `config_policy` | How the post-upgrade configuration is compared (below) |
 | `minimum_free_bytes` | Flash kept free on every member beyond the image, for package expansion; default 1,500,000,000 |

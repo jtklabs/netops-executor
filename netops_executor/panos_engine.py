@@ -104,6 +104,40 @@ def carries(state):
     return state == "active" or state.startswith("active-")
 
 
+def base_images(listing, version):
+    """Base images of version's feature release: flagged Base, else the lowest one downloaded below it."""
+    feature = feature_release(version)
+    same = sorted((v for v in listing if feature_release(v) == feature), key=version_key)
+    flagged = {v for v in same if listing[v].get("base")}
+    if flagged:
+        return flagged
+    lower = [v for v in same if listing[v].get("downloaded") and version_key(v) < version_key(version)]
+    return set(lower[:1])
+
+
+def old_images(listing, running, needed, target):
+    """Split downloaded versions into kept (with the reason) and old, oldest first.
+
+    The running image stays so the firewall can go back to it. Base images stay for the running
+    release (PAN-OS needs one to reinstall a release from another feature release) and for the
+    target (needed to install it even when this job does not stage it).
+    """
+    running_bases, target_bases = base_images(listing, running), base_images(listing, target)
+    kept, old = {}, []
+    for version in sorted((v for v, e in listing.items() if e.get("downloaded")), key=version_key):
+        if version == running or listing[version].get("current"):
+            kept[version] = "running"
+        elif version in needed:
+            kept[version] = "staged by this job"
+        elif version in running_bases:
+            kept[version] = "base image of the running release"
+        elif version in target_bases:
+            kept[version] = "base image of the target release"
+        else:
+            old.append(version)
+    return kept, old
+
+
 class PanosRunner(StepRunner):
     device_errors = (PanosError,)
     error = PanosError
@@ -602,6 +636,61 @@ class PanosRunner(StepRunner):
             raise PanosError(serial + " does not report software as downloaded: " + ", ".join(missing))
         self.event("software_staged", serial=serial, versions=needed)
 
+    def clean_images(self, serial, needed=()):
+        """With clean_old_images, delete downloaded images the firewall no longer needs.
+
+        Deleting an unused image never changes what the firewall runs: a refused delete is
+        reported, and the upgrade carries on.
+        """
+        if not self.request.clean_old_images:
+            return
+        self.phase = "clean_old_images"
+        firewall = self.fw(serial)
+        running = self.member(serial)["source"]["version"]
+        listing = firewall.software()
+        cleanup = self.member(serial)["image_cleanup"] = {"kept": {}, "deleted": [], "not_deleted": {}}
+        current = sorted(v for v, e in listing.items() if e.get("current"))
+        if not listing:
+            # Without update information PAN-OS lists no images, so nothing can be chosen safely.
+            cleanup["skipped"] = "the firewall lists no software (no update information)"
+        elif current and current != [running]:
+            cleanup["skipped"] = "the software listing marks " + ", ".join(current) + " as current"
+        if cleanup.get("skipped"):
+            self.event("image_cleanup_skipped", serial=serial, reason=cleanup["skipped"])
+            return
+        cleanup["kept"], old = old_images(listing, running, set(needed), self.request.target_version)
+        self.event("image_cleanup_selected", serial=serial, kept=cleanup["kept"], old=old)
+        if not old:
+            return
+        # A running download or install may be using an image.
+        self.wait_for_jobs(firewall)
+        for version in old:
+            self.checkpoint()
+            self.intent("image_delete", serial=serial, version=version)
+            try:
+                job_id = firewall.delete_software(version)
+                if job_id is not None:
+                    job = self.wait_job(job_id, 600, "image_delete", False, firewall)
+                    if job["result"] != "OK":
+                        raise PanosError(job["details"] or "delete job failed")
+            except PanosUnavailable:
+                raise
+            except PanosError as exc:
+                cleanup["not_deleted"][version] = str(exc)[:300]
+                self.event("image_delete_failed", serial=serial, version=version, error=str(exc)[:300])
+        # The listing afterwards is the evidence of what was deleted.
+        after = firewall.software()
+        if not after:
+            cleanup["unverified"] = [v for v in old if v not in cleanup["not_deleted"]]
+        else:
+            for version in old:
+                if after.get(version, {}).get("downloaded"):
+                    cleanup["not_deleted"].setdefault(version, "still listed as downloaded after the delete")
+                else:
+                    cleanup["not_deleted"].pop(version, None)
+                    cleanup["deleted"].append(version)
+        self.event("image_cleanup_completed", serial=serial, deleted=cleanup["deleted"])
+
     def download_on_firewall(self, serial):
         r = self.request
         firewall = self.fw(serial)
@@ -611,6 +700,7 @@ class PanosRunner(StepRunner):
         missing = [v for v in needed if v not in versions]
         if missing:
             raise PanosError("software not offered to " + serial + ": " + ", ".join(missing))
+        self.clean_images(serial, needed)
         self.member(serial)["software"] = {
             "source": "update_server",
             "required": needed,
@@ -636,6 +726,7 @@ class PanosRunner(StepRunner):
         versions = self.fw(serial).software()
         family = self.member(serial)["source"]["family"]
         needed = self.required_versions(serial, self.repository_versions(family))
+        self.clean_images(serial, needed)
         files = {v: "PanOS_" + family + "-" + v for v in needed}
         self.member(serial)["software"] = {
             "source": "panorama",
@@ -662,7 +753,10 @@ class PanosRunner(StepRunner):
         return needed
 
     def warnings(self):
-        return bool(self.result.get("tech_support_skipped"))
+        cleanups = [m.get("image_cleanup", {}) for m in self.result.get("members", {}).values()]
+        return bool(self.result.get("tech_support_skipped")) or any(
+            c.get("not_deleted") or c.get("skipped") or c.get("unverified") for c in cleanups
+        )
 
     def skip_tech_support(self, serial, reason):
         """Record a tech support file not collected under tech_support_best_effort."""
@@ -743,6 +837,7 @@ class PanosRunner(StepRunner):
         missing = [v for v in needed if v not in images]
         if missing:
             raise PanosError(f"no executor image for {serial} (family {family}): " + ", ".join(missing))
+        self.clean_images(serial, needed)
         versions = self.fw(serial).software()
         member["software"] = {
             "source": "executor",
@@ -1178,13 +1273,18 @@ class PanosRunner(StepRunner):
         """Every remaining step, in order, so pollers see a real total."""
         r = self.request
         plan = self.result["upgrade_plan"]
+        serials = [item["serial"] for item in plan]
+        on_target = [s for s in self.members if s not in serials] if r.clean_old_images else []
+        cleans = [("clean_images:" + s, partial(self.clean_images, s)) for s in on_target]
         if not plan:
             if r.stage_only:
-                return []
+                return cleans
             self.result["already_on_target"] = True
-            return [("validate_current", lambda: self.validate("validate_current", self.pair_sample))]
-        serials = [item["serial"] for item in plan]
+            return cleans + [
+                ("validate_current", lambda: self.validate("validate_current", self.pair_sample))
+            ]
         steps = [] if r.stage_only else [("backup:" + s, partial(self.backup, s)) for s in serials]
+        steps += cleans
         steps += [("stage:" + s, partial(self.stage, s)) for s in serials]
         if r.stage_only:
             return steps

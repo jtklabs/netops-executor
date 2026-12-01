@@ -34,6 +34,8 @@ class FakeFirewall:
         self.software = {v: v == version for v in ("10.2.9-h1", "11.1.0", TARGET)}
         self.internet = False
         self.update_info = True
+        self.bases = set()  # versions listed with release-type Base
+        self.refuse_delete = {}  # version -> the error PAN-OS answers a delete with
         self.mgmt_ip = "198.51.100." + str(10 + int(serial[-2:]))
         self.sha = {}
         self.import_status = 200
@@ -156,6 +158,8 @@ class FakeFirewall:
                 "<sw-updates><versions>"
                 + "".join(
                     f"<entry><version>{v}</version><downloaded>{'yes' if d else 'no'}</downloaded>"
+                    f"<current>{'yes' if v == self.version else 'no'}</current>"
+                    f"<release-type>{'Base' if v in self.bases else 'Feature'}</release-type>"
                     f"<sha256>{self.sha.get(v, '(null)')}</sha256></entry>"
                     for v, d in self.software.items()
                 )
@@ -168,6 +172,15 @@ class FakeFirewall:
             if self.on_download:
                 self.on_download()
             return f"<job>{self.job('Downld', polls=self.download_polls)}</job>"
+        if cmd.startswith("<delete><software><version>"):
+            version = field(cmd, "version")
+            if version == self.version:
+                return ("error", "Cannot delete the currently running image")
+            if version in self.refuse_delete:
+                return ("error", self.refuse_delete[version])
+            self.write("delete " + version)
+            self.software[version] = False
+            return "Successfully deleted image " + version
         if cmd.startswith("<request><system><software><install>"):
             self.write("install " + field(cmd, "version"))
             if self.install_result == "OK":

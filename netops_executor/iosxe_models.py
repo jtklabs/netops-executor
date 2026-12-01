@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 
 from .models import Model, Name, ScheduledRequest
 from .panos_models import merged, within_window
@@ -161,9 +161,11 @@ class IosxeUpgradeRequest(ScheduledRequest):
         default=True,
         description="write memory once validation passes so startup-config uses the new release's syntax; skipped when lines were removed",
     )
-    remove_inactive: bool = Field(
+    clean_old_images: bool = Field(
         default=True,
-        description="Run install remove inactive before copying when inactive packages exist or flash is short",
+        validation_alias=AliasChoices("clean_old_images", "remove_inactive"),
+        description="Run install remove inactive before copying when inactive packages exist or flash is short. "
+        "False refuses an upgrade while inactive packages exist. Also accepted as remove_inactive.",
     )
     allow_bundle_conversion: bool = Field(
         default=False, description="Allow a BUNDLE-mode switch to be converted to INSTALL mode by the install"
@@ -198,7 +200,7 @@ class IosxeUpgradeRequest(ScheduledRequest):
         steps = [
             "reserve_switch_and_peers",
             "prevalidate",
-            "remove_inactive_if_needed",
+            "clean_old_images_if_needed",
             "flash_image_copy_and_verify",
         ]
         if self.stage_only:

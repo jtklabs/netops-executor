@@ -3,6 +3,7 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from pydantic import (
+    AliasChoices,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -170,7 +171,13 @@ class JobRequest(ScheduledRequest):
     approved_models: list[str] = Field(default_factory=list)
     license_check_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     minimum_free_bytes: int = Field(default=1500000000, ge=0)
-    cleanup_images: bool = False
+    clean_old_images: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("clean_old_images", "cleanup_images"),
+        description="When the image filesystem is short of space, delete catalogued old installers, "
+        "excluding the requested images and the base image a requested hotfix needs. Also accepted as "
+        "cleanup_images.",
+    )
     stage_only: bool = Field(
         default=False,
         description="Preload: upload and verify the images ahead of the window. Reads version and disk only; no UCS, HA or traffic gates, install or reboot, and the HA peer is not reserved.",

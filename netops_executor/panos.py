@@ -62,6 +62,11 @@ def install(version):
     )
 
 
+def delete_software(version):
+    # The CLI's "delete software version <version>"; PAN-OS refuses to delete the running image.
+    return "<delete><software><version>" + version + "</version></software></delete>"
+
+
 def repository_download(filename):
     # Filenames are built only from validated family and version patterns.
     return (
@@ -468,6 +473,11 @@ class Firewall(Jobs):
                     "base": text(entry, "release-type").lower() == "base",
                 }
         return versions
+
+    def delete_software(self, version):
+        """Delete one downloaded image. Returns a job ID if PAN-OS runs the delete as a job."""
+        value = text(self.op(delete_software(version), timeout=300), "job")
+        return int(value) if value.isdigit() else None
 
     def interfaces(self):
         hw = self.op(INTERFACES).find("hw")
