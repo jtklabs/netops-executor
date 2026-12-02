@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from .iosxe_models import IosxeBatch, IosxeConfigPolicy, IosxeValidationPolicy
-from .models import Model, Name, ScheduledRequest
+from .models import Model, Name, UpgradeRequest
 
 FortiOSVersion = Annotated[str, Field(pattern=r"^\d{1,2}\.\d{1,2}\.\d{1,3}$")]
 
@@ -31,7 +31,7 @@ class FortigateValidationPolicy(IosxeValidationPolicy):
     min_session_percent: float | None = Field(default=None, ge=0, le=100)
 
 
-class FortigateUpgradeRequest(ScheduledRequest):
+class FortigateUpgradeRequest(UpgradeRequest):
     device: str = Field(
         min_length=1,
         max_length=253,
@@ -77,7 +77,7 @@ class FortigateUpgradeRequest(ScheduledRequest):
             raise ValueError("image name must carry the image build, such as -build2702-")
         return self
 
-    def plan(self):
+    def device_steps(self):
         steps = ["reserve_firewall", "prevalidate"]
         if self.software_source == "fortimanager":
             steps.append("fortimanager_upgrade_preview")

@@ -496,7 +496,8 @@ def test_api_plans_queues_and_validates(settings, store, staging):
     assert single.status_code == 202, single.text
     assert single.json()["queue"] == "priority"
     steps = client.post("/api/v1/fortigate/plan", json={**defaults, "device": "192.0.2.61"}).json()["steps"]
-    assert steps[-1] == "validate_traffic" and "stage_alternate_partition_over_one_time_ftp" in steps
+    assert steps[-2:] == ["validate_traffic", "stabilization_wait"]
+    assert "stage_alternate_partition_over_one_time_ftp" in steps
     assert client.post("/api/v1/fortigate/jobs", json={**defaults, "device": "eos1"}).status_code == 422
     bad = client.post(
         "/api/v1/fortigate/jobs",

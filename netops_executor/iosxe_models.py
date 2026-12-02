@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
-from .models import Model, Name, ScheduledRequest
+from .models import Model, Name, ScheduledRequest, UpgradeRequest
 from .panos_models import merged, within_window
 
 IosxeVersion = Annotated[str, Field(pattern=r"^\d{1,2}\.\d{1,2}\.\d{1,2}[a-z]?$")]
@@ -134,7 +134,7 @@ class IosxeValidationPolicy(Model):
     min_access_session_percent: float | None = Field(default=None, ge=0, le=100)
 
 
-class IosxeUpgradeRequest(ScheduledRequest):
+class IosxeUpgradeRequest(UpgradeRequest):
     device: str = Field(min_length=1, max_length=253, description="Switch inventory ID or management IP")
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
     target_version: IosxeVersion
@@ -195,7 +195,7 @@ class IosxeUpgradeRequest(ScheduledRequest):
             raise ValueError("image filename release must match target_version")
         return self
 
-    def plan(self):
+    def device_steps(self):
         steps = [
             "reserve_switch_and_peers",
             "prevalidate",

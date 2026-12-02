@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .models import Model, Name, ScheduledRequest
+from .models import Model, Name, ScheduledRequest, UpgradeRequest
 from .panos_models import merged, within_window
 
 OpengearVersion = Annotated[str, Field(pattern=r"^\d{1,2}\.\d{1,3}\.\d{1,3}(?:u\d{1,3})?$")]
@@ -33,7 +33,7 @@ class OpengearValidationPolicy(Model):
     )
 
 
-class OpengearUpgradeRequest(ScheduledRequest):
+class OpengearUpgradeRequest(UpgradeRequest):
     device: str = Field(min_length=1, max_length=253, description="IM7200 inventory ID or management IP")
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
     target_version: OpengearVersion
@@ -77,7 +77,7 @@ class OpengearUpgradeRequest(ScheduledRequest):
         self.staging_directory = str(p)
         return self
 
-    def plan(self):
+    def device_steps(self):
         steps = ["reserve_device", "prevalidate"]
         if self.config_backup and not self.stage_only:
             steps.append("backup")

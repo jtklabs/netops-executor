@@ -2,7 +2,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import f5_operations as ops
 from .admin_password import PasswordCheckUnavailable, matches_admin_password, reset_admin_password
@@ -1082,9 +1082,36 @@ class Runner:
         self.postvalidate(baseline, r)
         self.restore_addresses()
 
+    def stabilize(self):
+        """Hold a rebooted, validated unit's locks for stabilization_seconds before completing.
+
+        The next device of a batch cannot start until then. A cancel request only ends the wait:
+        the unit is already upgraded and validated, so the job keeps its outcome.
+        """
+        seconds = JobRequest.model_validate(self.job["request"]).stabilization_seconds
+        if not seconds or not self.boot_attempted:
+            return
+        ends = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        record = self.result["stabilization"] = {"seconds": seconds, "ends_at": ends.isoformat()}
+        self.result.setdefault("progress", {})["step"] = "stabilization"
+        self.event("stabilization_started", **record)
+        deadline = self.clock() + seconds
+        try:
+            while (left := deadline - self.clock()) > 0:
+                self.checkpoint()
+                self.wait(min(15, left))
+        except CancelRequested:
+            record["cut_short"] = "cancel requested"
+        record["completed_at"] = datetime.now(timezone.utc).isoformat()
+        self.event("stabilization_completed", **record)
+
     def run(self):
         try:
-            self.rollback() if self.job["kind"] == "rollback" else self.upgrade()
+            if self.job["kind"] == "rollback":
+                self.rollback()
+            else:
+                self.upgrade()
+                self.stabilize()
             if self.result.get("pre_validation") and self.result.get("post_validation"):
                 report = ltm_report(self.result["pre_validation"], self.result["post_validation"])
                 self.result["ltm_report"] = report

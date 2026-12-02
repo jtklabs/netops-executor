@@ -785,7 +785,8 @@ def test_api_plans_queues_batches_and_compares(settings, store):
     batch = response.json()
     assert batch["kind"] == "iosxe_upgrade" and batch["device_count"] == 3
     steps = client.post("/api/v1/iosxe/plan", json={**defaults, "device": "192.0.2.41"}).json()["steps"]
-    assert steps[-1] == "write_memory_after_validation" and "install_add_activate_commit" in steps
+    assert steps[-2:] == ["write_memory_after_validation", "stabilization_wait"]
+    assert "install_add_activate_commit" in steps
     assert client.post("/api/v1/iosxe/jobs", json={**defaults, "device": "eos1"}).status_code == 422
     single = client.post("/api/v1/iosxe/jobs", json={**defaults, "device": "192.0.2.41", "queue": "priority"})
     assert (single.json()["kind"], single.json()["queue"]) == ("iosxe_upgrade", "priority")

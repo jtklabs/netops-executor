@@ -906,6 +906,31 @@ service starts, so queued, scheduled and held jobs still run as submitted.
 Arista EOS, Cisco 2960-X, FortiGate and Opengear upgrades do not delete old images yet;
 they take the same flag name when they do.
 
+## Stabilization wait (`stabilization_seconds`)
+
+Every upgrade type takes `stabilization_seconds` (default 120, 0 to 7200), in single
+jobs and in batch `defaults` or `overrides`. Once an upgrade has passed validation, the
+job waits that long before it completes, so routing, HA and sessions can settle before
+the next device is touched. The job stays `running` and keeps its device locks while it
+waits, so a batch's next device does not start until the wait ends; the activity board
+shows it as `Running: stabilization`, and `result.stabilization.ends_at` says when it
+ends. Webhooks and emails follow the job's completion, after the wait.
+
+- `0` skips the wait.
+- Preloads (`stage_only`) and devices already on the target do not wait; neither does
+  an F5 job that does not reboot (an install alone only fills a spare volume).
+- A PAN-OS HA pair also waits this long between its two members, after the first member
+  passes validation and before the second is suspended.
+- Cancelling a job during its final wait ends the wait early; the job keeps its outcome
+  (`result.stabilization.cut_short`), and the batch's next device can start. To stop a
+  batch, cancel its queued jobs.
+- The wait holds a worker, so size the upgrade pool for it like any other part of a job.
+
+`result.stabilization` records `seconds`, `ends_at` and `completed_at`, and the plan
+endpoints end with a `stabilization_wait` step when the job will wait. This is separate
+from `validation_policy.settling_seconds`, which waits after a reboot and before
+validation.
+
 ## PAN-OS upgrades through Panorama
 
 Every firewall operation is a Panorama XML API request with `target=<firewall

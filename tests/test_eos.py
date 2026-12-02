@@ -418,10 +418,9 @@ def test_batch_api_queues_eos_waves_and_validates_peers(settings, store):
     assert single.status_code == 202, single.text
     assert single.json()["queue"] == "priority"
     assert [j["device"] for j in batch["jobs"] if j["wave"] == 1] == ["192.0.2.31"]
-    assert (
-        client.post("/api/v1/eos/plan", json={**body["defaults"], "device": "192.0.2.31"}).json()["steps"][-1]
-        == "validate_traffic"
-    )
+    assert client.post("/api/v1/eos/plan", json={**body["defaults"], "device": "192.0.2.31"}).json()["steps"][
+        -2:
+    ] == ["validate_traffic", "stabilization_wait"]
     bad = client.post(
         "/api/v1/eos/jobs", json={**body["defaults"], "device": "192.0.2.31", "mlag_peer": "192.0.2.31"}
     )

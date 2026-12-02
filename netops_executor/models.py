@@ -102,6 +102,35 @@ class ScheduledRequest(Model):
         return self
 
 
+class UpgradeRequest(ScheduledRequest):
+    """Fields every device upgrade takes, whatever the platform."""
+
+    stabilization_seconds: int = Field(
+        default=120,
+        ge=0,
+        le=7200,
+        description="Seconds to wait once an upgrade has passed validation, before the job completes, so "
+        "the network can stabilize before the next device starts. The job keeps its device locks while it "
+        "waits, so a batch's next device waits too. A PAN-OS HA pair also waits this long between its two "
+        "members. 0 skips the wait. Preloads (stage_only) and devices already on the target do not wait. "
+        "Cancelling the job during the wait ends it early; the job keeps its outcome.",
+    )
+
+    def device_steps(self):
+        raise NotImplementedError
+
+    def stabilizes(self):
+        """Whether a successful job of this request changes what the device runs."""
+        return not self.stage_only
+
+    def plan(self):
+        """The platform's steps, then the stabilization wait when the upgrade changes the device."""
+        steps = self.device_steps()
+        if self.stabilization_seconds and self.stabilizes():
+            steps = steps + ["stabilization_wait"]
+        return steps
+
+
 class Image(Model):
     name: Name
     sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -159,7 +188,7 @@ class AdminPasswordPolicy(Model):
         return self
 
 
-class JobRequest(ScheduledRequest):
+class JobRequest(UpgradeRequest):
     device: str = Field(min_length=1, max_length=253)
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
     ucs_credential: Name | None = None
@@ -280,7 +309,11 @@ class JobRequest(ScheduledRequest):
         matching base image already in /shared/images."""
         return bool(self.images) and all(i.kind == "hotfix" for i in self.images)
 
-    def plan(self):
+    def stabilizes(self):
+        # Only a reboot changes what a BIG-IP runs; an install fills a spare volume.
+        return self.reboot and not self.stage_only
+
+    def device_steps(self):
         if self.stage_only:
             return ["preload_checks", "transfer", "verify_images"]
         steps = ["prevalidate"]

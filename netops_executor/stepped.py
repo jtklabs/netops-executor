@@ -4,9 +4,10 @@ A step runs once; review gates pause a job and a decision resumes it after the c
 steps. Every disruptive write is recorded before it is sent and never replayed.
 """
 
+import math
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .ssh import DeviceError, digest
 from .store import CancelRequested, Deferred, LostOwnership, NeedsReview
@@ -156,6 +157,40 @@ class StepRunner:
             self.wait(min(15, remaining))
             remaining -= min(15, remaining)
 
+    def hold(self, step, seconds):
+        """Wait seconds, reporting the time left. A cancel request raises CancelRequested."""
+        progress = self.result.setdefault("progress", {})
+        progress["step"] = step
+        deadline = self.clock() + seconds
+        ends = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        while (left := deadline - self.clock()) > 0:
+            self.report(step, remaining_seconds=math.ceil(left), ends_at=ends.isoformat())
+            self.checkpoint()
+            self.wait(min(15, left))
+
+    def changed_software(self):
+        """False for a preload or a device that was already on the target: nothing to wait for."""
+        return not (getattr(self.request, "stage_only", False) or self.result.get("already_on_target"))
+
+    def stabilize(self):
+        """Hold a validated upgrade's locks for stabilization_seconds before the job completes.
+
+        The next device of a batch cannot start until then. A cancel request only ends the wait:
+        the device is already upgraded and validated, so the job keeps its outcome.
+        """
+        seconds = getattr(self.request, "stabilization_seconds", 0)
+        if not seconds or not self.changed_software():
+            return
+        ends = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        record = self.result["stabilization"] = {"seconds": seconds, "ends_at": ends.isoformat()}
+        self.event("stabilization_started", **record)
+        try:
+            self.hold("stabilization", seconds)
+        except CancelRequested:
+            record["cut_short"] = "cancel requested"
+        record["completed_at"] = datetime.now(timezone.utc).isoformat()
+        self.event("stabilization_completed", **record)
+
     def write_private(self, path, data):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as stream:
@@ -195,6 +230,7 @@ class StepRunner:
     def run(self):
         try:
             self.upgrade()
+            self.stabilize()
             self.result["completed"] = True
             self.event("completed")
             # Different devices use different profiles; a warning means one target fell back

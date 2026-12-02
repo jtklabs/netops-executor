@@ -1293,7 +1293,11 @@ class PanosRunner(StepRunner):
             steps.append(("preemption_disable", partial(self.preemption, "no")))
         if r.f5_drain:
             steps.append(("f5_drain", self.f5_drain))
-        for item in plan:
+        for index, item in enumerate(plan):
+            if index and r.stabilization_seconds:
+                # The first member passed validation; let the pair settle before touching its peer.
+                wait = partial(self.hold, "stabilization", r.stabilization_seconds)
+                steps.append(("stabilize_before:" + item["serial"], wait))
             steps += self.member_steps(item["serial"], item["handoff"])
         if preemption:
             steps.append(("preemption_restore", partial(self.preemption, None)))

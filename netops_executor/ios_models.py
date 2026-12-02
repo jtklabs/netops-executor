@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from .iosxe_models import IosxeBatch, IosxeConfigPolicy, IosxeImage, IosxeValidationPolicy
-from .models import Name, ScheduledRequest
+from .models import Name, UpgradeRequest
 
 IosVersion = Annotated[str, Field(pattern=r"^\d{2}\.\d{1,2}\(\d{1,3}[a-z]?\)[A-Z]{1,3}\d{0,3}[a-z]?$")]
 
@@ -29,7 +29,7 @@ class IosImage(IosxeImage):
     )
 
 
-class IosUpgradeRequest(ScheduledRequest):
+class IosUpgradeRequest(UpgradeRequest):
     device: str = Field(min_length=1, max_length=253, description="Switch inventory ID or management IP")
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
     target_version: IosVersion
@@ -80,7 +80,7 @@ class IosUpgradeRequest(ScheduledRequest):
             )
         return self
 
-    def plan(self):
+    def device_steps(self):
         steps = ["reserve_switch_and_peers", "prevalidate", "flash_tar_copy_and_verify"]
         if self.stage_only:
             return steps

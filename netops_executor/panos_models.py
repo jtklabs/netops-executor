@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .models import Model, Name, ScheduledRequest
+from .models import Model, Name, ScheduledRequest, UpgradeRequest
 
 Serial = Annotated[str, Field(pattern=r"^[0-9A-Za-z]{6,32}$")]
 PanosVersion = Annotated[str, Field(pattern=r"^\d{1,2}\.\d{1,2}\.\d{1,3}(?:-[a-z]{1,3}\d{1,4})?$")]
@@ -144,7 +144,7 @@ def merged(base, override):
     return result
 
 
-class PanosUpgradeRequest(ScheduledRequest):
+class PanosUpgradeRequest(UpgradeRequest):
     serial: Serial
     panorama: Name = Field(default="panorama", description="HTTP target ID of the managing Panorama")
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
@@ -247,7 +247,7 @@ class PanosUpgradeRequest(ScheduledRequest):
                 raise ValueError("management_addresses values must be hostnames or IP addresses")
         return self
 
-    def plan(self):
+    def device_steps(self):
         """Steps per member; an HA pair runs them for each member that is not on the target."""
         steps = ["discover_ha", "prevalidate"]
         if (self.config_backup or self.tech_support) and not self.stage_only:

@@ -881,7 +881,7 @@ def test_batch_api_queues_panos_waves(settings, store, panorama):
     item = store.get(next(j["id"] for j in batch["jobs"] if j["device"] == "0079510003"))
     assert item["request"]["validation_policy"]["on_timeout"] == "fail"
     plan = client.post("/api/v1/panos/plan", json={**body["defaults"], "serial": "0079510001"})
-    assert plan.json()["steps"][-1] == "validate_final"
+    assert plan.json()["steps"][-2:] == ["validate_final", "stabilization_wait"]
     assert "upload_to_firewall" in plan.json()["steps"]
     bad = client.post(
         "/api/v1/panos/jobs", json={**body["defaults"], "serial": "0079510001", "panorama": "other"}

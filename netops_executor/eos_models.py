@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .models import Model, Name, ScheduledRequest
+from .models import Model, Name, ScheduledRequest, UpgradeRequest
 from .panos_models import merged, within_window
 
 EosVersion = Annotated[str, Field(pattern=r"^\d{1,2}\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?[A-Z]{0,3}$")]
@@ -45,7 +45,7 @@ class EosValidationPolicy(Model):
     min_arp_percent: float | None = Field(default=None, ge=0, le=100)
 
 
-class EosUpgradeRequest(ScheduledRequest):
+class EosUpgradeRequest(UpgradeRequest):
     device: str = Field(min_length=1, max_length=253, description="Switch inventory ID or management IP")
     credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
     target_version: EosVersion
@@ -86,7 +86,7 @@ class EosUpgradeRequest(ScheduledRequest):
             raise ValueError("mlag_peer must be the other switch")
         return self
 
-    def plan(self):
+    def device_steps(self):
         steps = ["reserve_switch_and_mlag_peer", "prevalidate", "flash_image_upload_and_sha512"]
         if self.stage_only:
             return steps
