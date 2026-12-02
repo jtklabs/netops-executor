@@ -1104,9 +1104,9 @@ def create_app(settings=None):
             request.password.get_secret_value().encode(),
         )
 
-    def submit_with_secret(payload, lock, idempotency_key, kind, secret):
-        """Queue a job whose secret is encrypted apart from its public request (409 without a
-        credential key file)."""
+    def sealed(secret):
+        """Encrypt a job's secret apart from its public request (409 without a credential key file),
+        with the digest and matcher an idempotent replay is checked against."""
         cipher = vault.cipher()
 
         def matches(saved):
@@ -1118,15 +1118,14 @@ def create_app(settings=None):
                 vault.decrypt(cipher, saved["secret"]), secret
             )
 
-        return store.submit(
-            payload,
-            lock,
-            idempotency_key,
-            kind=kind,
-            secret=cipher.encrypt(secret),
-            secret_digest=secret_digest(secret),
-            secret_matches=matches,
-        )
+        return {
+            "secret": cipher.encrypt(secret),
+            "secret_digest": secret_digest(secret),
+            "secret_matches": matches,
+        }
+
+    def submit_with_secret(payload, lock, idempotency_key, kind, secret):
+        return store.submit(payload, lock, idempotency_key, kind=kind, **sealed(secret))
 
     def panorama_planned(request):
         if request.panorama not in settings.http_targets:
@@ -1280,9 +1279,14 @@ def create_app(settings=None):
         idempotency_key: Annotated[str | None, Header(min_length=1, max_length=160)] = None,
     ):
         p = panos_planned(request)
-        return store.submit(
-            request.model_dump(mode="json"), p.lock_key, idempotency_key, kind="panos_upgrade"
-        )
+        payload = request.model_dump(mode="json")  # never includes aws_credentials
+        if request.drains_aws():
+            if request.aws_credentials is None:
+                raise HTTPException(422, "aws_drain needs aws_credentials")
+            return submit_with_secret(
+                payload, p.lock_key, idempotency_key, "panos_upgrade", request.aws_credentials.secret()
+            )
+        return store.submit(payload, p.lock_key, idempotency_key, kind="panos_upgrade")
 
     @app.post(
         "/api/v1/panos/upgrade-batches",
@@ -1297,12 +1301,20 @@ def create_app(settings=None):
         request: PanosBatch,
         idempotency_key: Annotated[str | None, Header(min_length=1, max_length=160)] = None,
     ):
+        drains = False
         for wave in request.waves:
             for serial in wave.serials:
-                panos_planned(request.request_for(serial))
+                member = request.request_for(serial)
+                panos_planned(member)
+                drains = drains or member.drains_aws()
+        if drains and request.aws_credentials is None:
+            raise HTTPException(422, "aws_drain needs aws_credentials at the top level of the batch")
+        if request.aws_credentials is not None and not drains:
+            raise HTTPException(422, "aws_credentials are only used by aws_drain")
+        secret = sealed(request.aws_credentials.secret()) if drains else {}
         return published(
             store.create_batch(
-                request, idempotency_key, lambda serial: "panos:" + serial, kind="panos_upgrade"
+                request, idempotency_key, lambda serial: "panos:" + serial, kind="panos_upgrade", **secret
             )
         )
 

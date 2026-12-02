@@ -1,5 +1,6 @@
 """Panorama XML API client. Firewall operations are proxied with target=<serial>."""
 
+import ipaddress
 import os
 import re
 import ssl
@@ -22,6 +23,7 @@ JOBS = "<show><jobs><all></all></jobs></show>"
 SOFTWARE_CHECK = "<request><system><software><check></check></software></system></request>"
 SOFTWARE_INFO = "<request><system><software><info></info></software></system></request>"
 INTERFACES = "<show><interface>hardware</interface></show>"
+INTERFACE_ADDRESSES = "<show><interface>all</interface></show>"
 ROUTES = "<show><routing><route></route></routing></show>"
 BGP_PEERS = "<show><routing><protocol><bgp><peer></peer></bgp></protocol></routing></show>"
 TUNNELS = "<show><running><tunnel><flow><all></all></flow></tunnel></running></show>"
@@ -512,6 +514,37 @@ class Firewall(Jobs):
         if not value.isdigit():
             raise PanosError("show session info returned no num-active")
         return int(value)
+
+    def session_info(self):
+        """Active sessions plus throughput (kbps) and new connections per second where reported."""
+        result = self.op(SESSIONS)
+        values = {}
+        for key, name in (
+            ("sessions", "num-active"),
+            ("throughput", "kbps"),
+            ("connections_per_second", "cps"),
+        ):
+            if text(result, name).isdigit():
+                values[key] = int(text(result, name))
+        if "sessions" not in values:
+            raise PanosError("show session info returned no num-active")
+        return values
+
+    def addresses(self):
+        """IP addresses on the firewall's logical interfaces (show interface all)."""
+        found = set()
+        ifnet = self.op(INTERFACE_ADDRESSES).find("ifnet")
+        for entry in ifnet.findall("entry") if ifnet is not None else []:
+            for field in ("ip", "addr6/member"):
+                for node in entry.findall(field):
+                    value = (node.text or "").strip().split("/")[0]
+                    try:
+                        address = ipaddress.ip_address(value)
+                    except ValueError:
+                        continue
+                    if not address.is_link_local:
+                        found.add(str(address))
+        return sorted(found)
 
     def arp_count(self):
         value = text(self.op(ARP), "total")

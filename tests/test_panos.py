@@ -62,6 +62,9 @@ class FakeFirewall:
         self.bgp = {"isp1": "Established"}
         self.bgp_after_upgrade = None
         self.tunnels = {"branch-1": "active"}
+        # show session info: an int, or a callable for readings that change during a job
+        self.sessions, self.kbps, self.cps = 1000, 8000, 40
+        self.addresses = ["10.0.1.10", "10.0.2.10"]  # dataplane addresses (show interface all)
         self.writes = []
         self.log = []
 
@@ -229,7 +232,18 @@ class FakeFirewall:
                 + "</IPSec>"
             )
         if cmd == panos.SESSIONS:
-            return "<num-active>1000</num-active>"
+            sessions = self.sessions() if callable(self.sessions) else self.sessions
+            return f"<num-active>{sessions}</num-active><kbps>{self.kbps}</kbps><cps>{self.cps}</cps>"
+        if cmd == panos.INTERFACE_ADDRESSES:
+            return (
+                "<ifnet>"
+                + f"<entry><name>management</name><ip>{self.mgmt_ip}/24</ip></entry>"
+                + "".join(
+                    f"<entry><name>ethernet1/{n}</name><ip>{a}/24</ip></entry>"
+                    for n, a in enumerate(self.addresses, 1)
+                )
+                + "<entry><name>ethernet1/9</name><ip>N/A</ip></entry></ifnet>"
+            )
         if cmd == panos.ARP:
             return "<max>2000</max><total>50</total>"
         if cmd == panos.RUNNING_CONFIG:
@@ -478,10 +492,10 @@ def submit(store, serial, **options):
     return store.submit(request.model_dump(mode="json"), "panos:" + serial, kind="panos_upgrade")
 
 
-def work(settings, store, worker="w", f5=None):
+def work(settings, store, worker="w", f5=None, **runner):
     job = store.claim(worker)
     clock = Clock()
-    PanosRunner(settings, store, job, worker, sleep=clock.sleep, clock=clock.clock, f5=f5).run()
+    PanosRunner(settings, store, job, worker, sleep=clock.sleep, clock=clock.clock, f5=f5, **runner).run()
     return store.get(job["id"])
 
 

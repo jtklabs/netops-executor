@@ -1035,8 +1035,9 @@ both members of a pair. `operation` describes what is running now, with a real
 `percent` where one exists: `upload` (bytes sent by the executor), `software_upload`,
 `software_download`, `panorama_download`, `install` and `commit` (the PAN-OS job's own
 percentage) and `f5_drain` (connections drained towards the threshold). `reboot`
-(elapsed/timeout), `validation` (consecutive passes), `tech_support`, `settle` and
-`upload_confirmation` carry status fields instead. The same operations appear as
+(elapsed/timeout), `validation` (consecutive passes), `tech_support`, `settle`,
+`upload_confirmation`, `aws_drain` (seconds left and sessions), `aws_restore` (targets
+healthy again) and `aws_balance_wait` carry status fields instead. The same operations appear as
 `progress` events in `GET /api/v1/jobs/{id}/events`, written at most every five
 seconds or when the whole percent changes, alongside every step's own events.
 
@@ -1222,6 +1223,152 @@ traffic reaches it, and ends `recovery_required` or at a review gate; accepting 
 retrying the gate continues to the restore. `result.f5_drain` records the original
 address states, changed addresses, connection counts, threshold, timeout and restore.
 HA pairs move traffic with failover instead, so `f5_drain` is refused for them.
+
+### Draining Amazon load balancers (`aws_drain`)
+
+Where a standalone firewall is a target of AWS load balancers (Gateway, Network or
+Application Load Balancer target groups), add `aws_drain` and send temporary AWS
+credentials with the job. The job finds every target group the firewall is in,
+deregisters it before the install, and registers it again after it has validated:
+
+```json
+{
+  "serial": "007951000123456",
+  "target_version": "11.1.6-h3",
+  "allowed_source_versions": ["10.2.9-h1"],
+  "aws_drain": {
+    "regions": ["us-east-1"],
+    "drain_seconds": 300,
+    "balance_wait_seconds": 600,
+    "balance_percent": 60
+  },
+  "aws_credentials": {
+    "access_key_id": "ASIA...",
+    "secret_access_key": "...",
+    "session_token": "...",
+    "expiration": "2026-12-02T18:30:00Z"
+  }
+}
+```
+
+`aws_credentials` takes the output of `aws sts assume-role` (or SSO / Identity Center
+role credentials). A session token is required: only temporary credentials are
+accepted. They are encrypted with `config/credentials.key` apart from the job's public
+request, the same way as rotation passwords, so the job endpoints need that key file
+(409 without it). They are never stored with the request, never returned, and are
+erased as soon as the job can no longer run or resume. A job at a review gate keeps
+them so a retry can finish the restore. For a batch, send `aws_credentials` once at
+the top level, never in `defaults` or `overrides` (refused): each firewall's job gets
+its own encrypted copy. `POST /api/v1/panos/plan` needs no credentials, and neither
+does a `stage_only` preload, which drains nothing.
+
+The credentials must stay valid until the firewall is registered again, typically
+the drain plus 20–40 minutes for the install, reboot and validation. In a batch they
+must last until its last firewall is registered again. With `expiration`, the job
+refuses to drain when fewer than `drain_seconds + credential_margin_seconds` remain.
+
+How the firewall is found, read-only, in every listed region:
+
+1. **Its addresses.** The management address (`management_addresses`, else
+   Panorama's), plus the addresses on its interfaces (`show interface all`).
+2. **Its EC2 instance.** The instance whose network interfaces carry those addresses.
+   If they are on more than one instance (overlapping address space), the job stops
+   rather than guess: set `instance_ids` or `vpc_ids`. With the instance found, every
+   address on any of its interfaces counts.
+3. **Its targets.** Every target group with a load balancer attached is searched. The
+   firewall's targets are the instance itself in `instance` target groups, and its
+   addresses in `ip` target groups of the same VPC. The same address in another VPC
+   is someone else's and is never touched. A firewall with no EC2 instance (on
+   premises) matches by its interface addresses only where they are registered from
+   outside the VPC (Availability Zone `all`). `target_addresses` adds addresses to
+   drain in any searched group.
+
+A firewall that is in no target group fails the job before any change. The target
+groups found are reserved as `aws-target-group:<arn>` keys. Two firewalls of one
+target group therefore never drain at the same time, whatever `upgrade_at_a_time` is.
+
+| `aws_drain` option | Behavior/default |
+| --- | --- |
+| `regions` | Required, 1–10 regions to search |
+| `instance_ids`, `target_addresses` | Name the firewall's instance or extra IP targets instead of relying on discovery |
+| `target_group_arns`, `load_balancer_names`, `vpc_ids` | Narrow the search |
+| `drain_seconds` | Default 300: how long to wait after deregistering before the install |
+| `min_healthy_remaining` | Default 1: refuse to drain when fewer other healthy targets would be left in a target group. With cross-zone load balancing off, this applies per Availability Zone of the firewall's targets. 0 skips the check |
+| `healthy_timeout_seconds` | Default 600: after registering again, how long targets that were healthy before may take to be healthy |
+| `balance_wait_seconds` | Default 300: after they are healthy, how long to wait before the balance check |
+| `balance_metric` | `sessions` (default), `throughput` (kbps) or `connections_per_second`, from `show session info` |
+| `balance_percent` | Default 50: balanced when the metric is back to at least this percent of its reading just before the drain |
+| `on_unbalanced` | `warn` (default) completes with warnings. `fail` ends `recovery_required`, keeping the locks so a batch stops, until an operator resolves it. The firewall stays registered either way |
+| `credential_margin_seconds` | Default 1800; see above |
+
+Sequence:
+
+1. **Prechecks.** These run before backups and staging, and only when the firewall
+   needs the upgrade. They check the credential expiry and each target group's
+   remaining healthy capacity.
+2. **Drain.** After staging, the job checks capacity again with fresh target health
+   and records the firewall's session info. It then deregisters each of its targets
+   that is registered, recording each before the call, and waits `drain_seconds`. The
+   wait reports the time left and the session count, and can be cancelled. Each
+   target group's own deregistration delay still applies on the AWS side; it is
+   shown in `result.aws_drain.target_groups[].deregistration_delay_seconds`.
+3. **Install and validate.** Install, reboot and validation run as usual. Session and
+   ARP thresholds are skipped while the firewall is drained.
+4. **Register and check.** The job registers exactly the targets it deregistered,
+   with the same port and, for IP targets, zone. It waits for those that were healthy
+   before to be healthy again. After `balance_wait_seconds` it reads the metric three
+   times, 10 seconds apart, and compares the median with the pre-drain reading. It
+   also checks that the targets are still healthy.
+5. **Stabilization.** `stabilization_seconds` then holds the locks as usual.
+
+On a failure or cancel before the install, the targets are registered again and the
+job ends `failed` or `cancelled`. An upgraded firewall that has not passed validation
+stays drained and ends `recovery_required` or at a review gate; accepting or retrying
+the gate continues to the restore.
+
+`result.aws_drain` records the following:
+
+- the identity used and the instance found in each region;
+- the target groups with their load balancers, cross-zone setting and targets;
+- `deregistered` and `pending_restore`;
+- the session readings before and after the drain;
+- `balance`, with the samples, percent and any problems.
+
+After `recovery_required`, `pending_restore` lists each target still to register,
+with its target group ARN, ID, port and zone, so it can be registered by hand.
+`credential_usage` shows the AWS identity per region. HA pairs move traffic with
+failover instead, so `aws_drain` is refused for them, and `aws_drain` and `f5_drain`
+cannot be combined.
+
+The executor needs HTTPS to the regional STS, EC2 and Elastic Load Balancing
+endpoints (through `HTTPS_PROXY` if set). The role needs only these permissions:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeInstances",
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTargetHealth",
+        "elasticloadbalancing:DescribeTargetGroupAttributes",
+        "elasticloadbalancing:DescribeLoadBalancerAttributes"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:RegisterTargets"],
+      "Resource": "arn:aws:elasticloadbalancing:*:*:targetgroup/*"
+    }
+  ]
+}
+```
+
+Scope the second statement to the firewalls' target groups where you can.
 
 Preemption is restored by setting the original value locally. If HA election
 settings come from a Panorama template, this leaves a local override equal to the

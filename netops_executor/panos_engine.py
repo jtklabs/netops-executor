@@ -3,13 +3,16 @@
 An HA pair is one unit of work: a job for either member upgrades both, one at a time.
 """
 
+import json
 import math
 import os
 import time
 from datetime import datetime, timezone
 from functools import partial
 
+from .aws_elb import GONE, HEALTHY, Aws, AwsError, capacity, cross_zone, is_address, target
 from .config import HTTPTarget, under
+from .credentials import Vault
 from .device import BigIP, Plateau
 from .image_cache import cached_image
 from .panos import (
@@ -28,7 +31,8 @@ from .panos import (
 )
 from .panos_models import PanosUpgradeRequest, feature_release, version_key
 from .ssh import SSH, DeviceError, digest
-from .stepped import StepRunner
+from .stepped import CancelRequested, StepRunner
+from .store import Conflict
 
 TRAFFIC_CATEGORIES = ("interfaces", "routes", "bgp_peers", "ipsec_tunnels", "sessions", "arp")
 # Values that mean an object carries traffic; baseline objects in this state must recover.
@@ -138,19 +142,40 @@ def old_images(listing, running, needed, target):
     return kept, old
 
 
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def key(item):
+    return item["id"], item.get("port")
+
+
 class PanosRunner(StepRunner):
-    device_errors = (PanosError,)
+    device_errors = (PanosError, AwsError)
     error = PanosError
     model = PanosUpgradeRequest
 
     def __init__(
-        self, settings, store, job, worker, panorama=None, sleep=time.sleep, clock=time.monotonic, f5=None
+        self,
+        settings,
+        store,
+        job,
+        worker,
+        panorama=None,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        f5=None,
+        aws=Aws,
     ):
         super().__init__(settings, store, job, worker, sleep, clock)
         self.panorama = panorama
         self.firewalls = {}
         self.direct_clients = {}
         self.f5_device = f5
+        self.aws_factory = aws
+        self.aws_clients = {}
+        self.aws_keys = None
+        self.aws_zones = {}
 
     def setup(self):
         # Inside run(): a removed Panorama target or credential fails this job, never the worker.
@@ -200,6 +225,7 @@ class PanosRunner(StepRunner):
             any(m.get("suspended") or staged(m) for m in members)
             or any(p["current"] != p["original"] for p in self.result.get("preemption", {}).values())
             or self.f5_drained()
+            or self.aws_drained()
         )
 
     def reserve(self):
@@ -228,6 +254,15 @@ class PanosRunner(StepRunner):
         keys = [self.job["lock_key"], "panos:" + serial]
         if peer:
             keys += ["panos:" + peer, "panos-ha:" + ":".join(sorted((serial, peer)))]
+        if self.request.drains_aws():
+            if topology["enabled"]:
+                raise PanosError("aws_drain applies to standalone firewalls")
+            if "aws_drain" not in self.result:
+                self.aws_discover()
+            # Two firewalls of one target group never drain at once, whatever upgrade_at_a_time is.
+            keys += sorted(
+                {"aws-target-group:" + g["arn"] for g in self.result["aws_drain"]["target_groups"]}
+            )
         if self.request.f5_drain:
             # The same keys F5 upgrade, SSH and HTTP jobs take, so none can overlap the drain.
             f5 = self.settings.device(self.request.f5_drain.device)
@@ -507,6 +542,385 @@ class PanosRunner(StepRunner):
         state["restored"] = True
         self.event("f5_restored", device=state["device"], addresses=len(state["changed_addresses"]))
 
+    # Amazon load balancers ------------------------------------------------------------------
+
+    def aws_credentials(self):
+        """The job's temporary credentials, decrypted from its secret; never stored in the result."""
+        if self.aws_keys is None:
+            try:
+                vault = Vault(self.store, self.settings.credential_key_file)
+                self.aws_keys = json.loads(vault.job_password(self.job["id"]))
+            except (Conflict, ValueError, OSError):
+                raise AwsError(
+                    "the job's AWS credentials are unavailable (they are erased once a job can no longer "
+                    "run or resume); submit the job again with aws_credentials"
+                ) from None
+        return self.aws_keys
+
+    def aws(self, region):
+        if region not in self.aws_clients:
+            self.aws_clients[region] = self.aws_factory(self.aws_credentials(), region)
+        return self.aws_clients[region]
+
+    def aws_drained(self):
+        return bool(self.result.get("aws_drain", {}).get("pending_restore"))
+
+    def aws_discover(self):
+        """Every target group in the requested regions this firewall is a target of. Read-only."""
+        r, drain = self.request, self.request.aws_drain
+        entry = self.panorama.device(r.serial) or {}
+        seeds = {r.management_addresses.get(r.serial) or entry.get("address", "")}
+        try:
+            seeds |= set(self.fw(r.serial).addresses())
+        except PanosError as exc:
+            self.event("aws_firewall_addresses_unavailable", error=str(exc)[:300])
+        seeds = sorted(a for a in seeds if is_address(a))
+        state = {
+            "firewall_addresses": seeds,
+            "regions": {},
+            "target_groups": [],
+            "deregistered": [],
+            "pending_restore": [],
+            "registered": False,
+            "restored": False,
+        }
+        for region in drain.regions:
+            aws = self.aws(region)
+            identity = aws.identity()
+            self.audit(
+                {
+                    "kind": "aws",
+                    "target": "aws:" + region,
+                    "profile": "request:aws_credentials",
+                    "outcome": "authenticated",
+                    "connection": "aws_drain",
+                    "identity": identity["arn"],
+                }
+            )
+            instances = set(drain.instance_ids)
+            if not instances and seeds:
+                found = aws.interfaces(addresses=seeds, vpc_ids=drain.vpc_ids)
+                instances = {e["instance_id"] for e in found if e["instance_id"]}
+                if len(instances) > 1:
+                    # Overlapping address space: never guess which instance is this firewall.
+                    raise AwsError(
+                        f"the firewall's addresses are on {len(instances)} EC2 instances in {region} ("
+                        + ", ".join(sorted(instances))
+                        + "); set aws_drain.instance_ids or aws_drain.vpc_ids"
+                    )
+            interfaces = aws.interfaces(instance_ids=instances) if instances else []
+            # An instance's address is its target only in the VPC of the interface carrying it.
+            owned = {}
+            for eni in interfaces:
+                self.aws_zones[eni["instance_id"]] = eni["zone"]
+                for address in eni["addresses"]:
+                    owned.setdefault(address, set()).add(eni["vpc"])
+            explicit = set(drain.target_addresses)
+
+            def ours(group, item):
+                if group["type"] == "instance":
+                    return item["id"] in instances
+                if item["id"] in explicit or group["vpc"] in owned.get(item["id"], ()):
+                    return True
+                # Addresses outside every VPC (an on-premises firewall's) are registered with zone all.
+                return not instances and item.get("zone") == "all" and item["id"] in seeds
+
+            for group in aws.target_groups(drain.target_group_arns):
+                names = {b["name"] for b in group["load_balancers"]}
+                if group["type"] not in ("instance", "ip") or not group["load_balancers"]:
+                    continue  # a group no load balancer uses carries no traffic
+                if drain.load_balancer_names and not names & set(drain.load_balancer_names):
+                    continue
+                health = aws.health(group["arn"])
+                mine = [t for t in health if ours(group, t)]
+                if not mine:
+                    continue
+                attributes = aws.group_attributes(group["arn"])
+                isolated = any(
+                    not cross_zone(
+                        attributes,
+                        {} if b["type"] == "application" else aws.balancer_attributes(b["arn"]),
+                        b["type"],
+                    )
+                    for b in group["load_balancers"]
+                )
+                for item in mine:
+                    item["zone"] = item.get("zone") or self.aws_zones.get(item["id"])
+                state["target_groups"].append(
+                    {
+                        "region": region,
+                        "arn": group["arn"],
+                        "name": group["name"],
+                        "type": group["type"],
+                        "vpc": group["vpc"],
+                        "load_balancers": [
+                            {"name": b["name"], "type": b["type"]} for b in group["load_balancers"]
+                        ],
+                        "cross_zone": not isolated,
+                        "deregistration_delay_seconds": int(
+                            attributes.get("deregistration_delay.timeout_seconds", "300")
+                        ),
+                        "targets": [
+                            {"id": t["id"], "port": t["port"], "zone": t["zone"], "state": t["state"]}
+                            for t in mine
+                        ],
+                    }
+                )
+            state["regions"][region] = {
+                "account": identity["account"],
+                "identity": identity["arn"],
+                "instance_ids": sorted(instances),
+            }
+        if not state["target_groups"]:
+            raise AwsError(
+                "the firewall is not a target of any load balancer target group in "
+                + ", ".join(drain.regions)
+                + " (looked for instances "
+                + (
+                    ", ".join(sorted({i for v in state["regions"].values() for i in v["instance_ids"]}))
+                    or "none"
+                )
+                + " and addresses "
+                + (", ".join(sorted(set(seeds) | set(drain.target_addresses))) or "none")
+                + "); set aws_drain.instance_ids or aws_drain.target_addresses"
+            )
+        self.result["aws_drain"] = state
+        self.event(
+            "aws_targets_discovered",
+            target_groups=[
+                {"name": g["name"], "region": g["region"], "targets": len(g["targets"])}
+                for g in state["target_groups"]
+            ],
+        )
+
+    def aws_fill_zones(self, aws, group, items):
+        """Zones for a capacity check without cross-zone load balancing."""
+        if group["type"] == "instance":
+            missing = {t["id"] for t in items if not t.get("zone") and t["id"] not in self.aws_zones}
+            if missing:
+                self.aws_zones.update(aws.instance_zones(missing))
+            for item in items:
+                item["zone"] = item.get("zone") or self.aws_zones.get(item["id"])
+            return
+        missing = [t["id"] for t in items if not t.get("zone")]
+        if missing:
+            found = aws.interfaces(addresses=missing, vpc_ids=[group["vpc"]] if group["vpc"] else ())
+            zones = {a: e["zone"] for e in found for a in e["addresses"]}
+            for item in items:
+                item["zone"] = item.get("zone") or zones.get(item["id"])
+
+    def aws_check_capacity(self):
+        """Fresh target health per group; refuses when draining would leave too few healthy targets."""
+        drain, state = self.request.aws_drain, self.result["aws_drain"]
+        current = {}
+        for group in state["target_groups"]:
+            aws = self.aws(group["region"])
+            health = aws.health(group["arn"])
+            recorded = {key(t) for t in group["targets"]}
+            mine = [t for t in health if key(t) in recorded]
+            others = [t for t in health if key(t) not in recorded]
+            if not group["cross_zone"]:
+                for item in mine:
+                    item["zone"] = item.get("zone") or next(
+                        (t["zone"] for t in group["targets"] if key(t) == key(item)), None
+                    )
+                self.aws_fill_zones(aws, group, mine + others)
+            leaving = [t for t in mine if t["state"] not in GONE]
+            problems = capacity(leaving, others, drain.min_healthy_remaining, not group["cross_zone"])
+            if problems:
+                raise AwsError("target group " + group["name"] + ": " + problems[0])
+            group["healthy_others"] = sum(t["state"] == HEALTHY for t in others)
+            current[group["arn"]] = {key(t): t["state"] for t in mine}
+        return current
+
+    def aws_check_expiry(self):
+        drain = self.request.aws_drain
+        expiration = self.aws_credentials().get("expiration")
+        if not expiration:
+            return
+        left = (datetime.fromisoformat(expiration) - datetime.now(timezone.utc)).total_seconds()
+        needed = drain.drain_seconds + drain.credential_margin_seconds
+        if left < needed:
+            raise AwsError(
+                f"the AWS credentials expire in {max(0, int(left))} s, too soon to drain and register the "
+                f"firewall again (drain_seconds plus credential_margin_seconds is {needed} s); submit the "
+                "job again with fresh credentials"
+            )
+
+    def aws_precheck(self):
+        if not self.request.drains_aws():
+            return
+        self.aws_check_expiry()
+        self.aws_check_capacity()
+        self.event(
+            "aws_precheck_completed",
+            target_groups=[
+                {"name": g["name"], "healthy_others": g["healthy_others"]}
+                for g in self.result["aws_drain"]["target_groups"]
+            ],
+        )
+
+    def aws_drain(self):
+        """Deregister the firewall's targets, then let connections finish for drain_seconds."""
+        drain, state, serial = self.request.aws_drain, self.result["aws_drain"], self.request.serial
+        self.checkpoint()
+        self.aws_check_expiry()
+        current = self.aws_check_capacity()
+        state["before_drain"] = self.fw(serial).session_info()
+        self.event("aws_drain_snapshot", **state["before_drain"])
+        for group in state["target_groups"]:
+            registered = current[group["arn"]]
+            leaving = [
+                t
+                for t in group["targets"]
+                if registered.get(key(t)) is not None and registered[key(t)] not in GONE
+            ]
+            if not leaving:
+                continue
+            self.checkpoint()
+            items = [
+                {
+                    "region": group["region"],
+                    "target_group": group["arn"],
+                    "target_group_name": group["name"],
+                    "type": group["type"],
+                    "id": t["id"],
+                    "port": t["port"],
+                    "zone": t["zone"],
+                    "state": registered[key(t)],
+                }
+                for t in leaving
+            ]
+            # Recorded before the call, so a lost response still registers them again.
+            state["deregistered"] += items
+            state["pending_restore"] += items
+            self.intent(
+                "aws_deregister_targets", target_group=group["name"], targets=[t["id"] for t in leaving]
+            )
+            self.aws(group["region"]).deregister(group["arn"], [target(t, group["type"]) for t in leaving])
+        state["drain_started_at"] = now()
+        self.event(
+            "aws_targets_deregistered", targets=len(state["deregistered"]), seconds=drain.drain_seconds
+        )
+        deadline, sampled, sessions = self.clock() + drain.drain_seconds, None, None
+        while (left := deadline - self.clock()) > 0:
+            self.checkpoint()
+            if sampled is None or self.clock() - sampled >= 30:
+                sampled = self.clock()
+                try:
+                    sessions = self.fw(serial).session_info()["sessions"]
+                except PanosError:
+                    sessions = None
+            self.report("aws_drain", serial, remaining_seconds=math.ceil(left), sessions=sessions)
+            self.wait(min(15, left))
+        try:
+            state["after_drain"] = self.fw(serial).session_info()
+        except PanosError:
+            state["after_drain"] = None
+        self.event("aws_drain_completed", seconds=drain.drain_seconds, after=state["after_drain"])
+
+    def aws_restore(self, wait=True):
+        """Register exactly the targets this job deregistered, then wait for those that were healthy."""
+        state = self.result.get("aws_drain")
+        if not state or state["restored"]:
+            return
+        if state["pending_restore"]:
+            groups = {}
+            for item in state["pending_restore"]:
+                groups.setdefault((item["region"], item["target_group"], item["type"]), []).append(item)
+            for (region, arn, kind), items in groups.items():
+                self.intent("aws_register_targets", target_group=arn, targets=[i["id"] for i in items])
+                self.aws(region).register(arn, [target(i, kind) for i in items])
+                state["pending_restore"] = [i for i in state["pending_restore"] if i not in items]
+            state["registered"] = True
+            state["registered_at"] = now()
+            self.event("aws_targets_registered", targets=len(state["deregistered"]))
+        if not wait:
+            # Called while stopping: the firewall is unchanged and back in its target groups.
+            return
+        timeout = self.request.aws_drain.healthy_timeout_seconds
+        wanted = [i for i in state["deregistered"] if i["state"] == HEALTHY]
+        deadline = self.clock() + timeout
+        while True:
+            self.checkpoint()
+            health = {}
+            for region, arn in {(i["region"], i["target_group"]) for i in wanted}:
+                for item in self.aws(region).health(arn):
+                    health[(arn, *key(item))] = item["state"]
+            waiting = [i for i in wanted if health.get((i["target_group"], *key(i))) != HEALTHY]
+            self.report("aws_restore", healthy=len(wanted) - len(waiting), targets=len(wanted))
+            if not waiting:
+                break
+            if self.clock() >= deadline:
+                raise AwsError(
+                    f"targets were registered again but are not healthy after {timeout} s: "
+                    + ", ".join(
+                        f"{i['target_group_name']} {i['id']} ({health.get((i['target_group'], *key(i)), 'missing')})"
+                        for i in waiting[:20]
+                    )
+                )
+            self.wait(min(10, max(1, deadline - self.clock())))
+        state["restored"] = True
+        state["healthy_at"] = now()
+        self.event("aws_restored", targets=len(state["deregistered"]))
+
+    def aws_balance(self):
+        """After balance_wait_seconds, check the firewall carries traffic again: the median of three
+        readings against its own reading just before the drain."""
+        drain, state, serial = self.request.aws_drain, self.result["aws_drain"], self.request.serial
+        metric = drain.balance_metric
+        before = (state.get("before_drain") or {}).get(metric)
+        record = state["balance"] = {
+            "metric": metric,
+            "before_drain": before,
+            "required_percent": drain.balance_percent,
+            "wait_seconds": drain.balance_wait_seconds,
+        }
+        try:
+            self.hold("aws_balance_wait", drain.balance_wait_seconds)
+            samples = []
+            for index in range(3):
+                if index:
+                    self.checkpoint()
+                    self.wait(10)
+                samples.append(self.fw(serial).session_info().get(metric))
+        except CancelRequested:
+            # The firewall is upgraded, validated and registered: a cancel only skips the check.
+            record["skipped"] = "cancel requested"
+            self.event("aws_balance_skipped", reason="cancel requested")
+            return
+        values = sorted(v for v in samples if v is not None)
+        health = {}
+        for group in state["target_groups"]:
+            for item in self.aws(group["region"]).health(group["arn"]):
+                health[(group["arn"], *key(item))] = item["state"]
+        unhealthy = [
+            f"{i['target_group_name']} {i['id']}"
+            for i in state["deregistered"]
+            if i["state"] == HEALTHY and health.get((i["target_group"], *key(i))) != HEALTHY
+        ]
+        record.update(samples=samples, unhealthy_targets=unhealthy)
+        problems = ["targets no longer healthy: " + ", ".join(unhealthy[:20])] if unhealthy else []
+        if not values:
+            problems.append("the firewall did not report " + metric)
+        elif not before:
+            record["after"] = values[len(values) // 2]
+            record["note"] = "no traffic before the drain to compare with"
+        else:
+            record["after"] = values[len(values) // 2]
+            record["percent"] = round(100 * record["after"] / before, 1)
+            if record["percent"] < drain.balance_percent:
+                problems.append(
+                    f"{metric} is {record['after']}, {record['percent']}% of {before} before the drain; "
+                    f"at least {drain.balance_percent}% required"
+                )
+        record["passed"] = not problems
+        if problems:
+            record["problems"] = problems
+        self.event("aws_balance_checked", **record)
+        if problems and drain.on_unbalanced == "fail":
+            raise AwsError("traffic has not balanced back: " + "; ".join(problems))
+
     def prevalidate(self):
         preload = self.request.stage_only
         for serial in self.members:
@@ -517,6 +931,9 @@ class PanosRunner(StepRunner):
             self.f5_precheck()
         self.result["pre_validation"] = {"traffic": {} if preload else self.baseline()}
         self.result["upgrade_plan"] = self.upgrade_plan()
+        if not preload and self.result["upgrade_plan"]:
+            # Nothing is drained for a firewall already on the target.
+            self.aws_precheck()
         self.event("pre_validation_completed", plan=self.result["upgrade_plan"])
 
     def backup(self, serial):
@@ -758,8 +1175,11 @@ class PanosRunner(StepRunner):
 
     def warnings(self):
         cleanups = [m.get("image_cleanup", {}) for m in self.result.get("members", {}).values()]
-        return bool(self.result.get("tech_support_skipped")) or any(
-            c.get("not_deleted") or c.get("skipped") or c.get("unverified") for c in cleanups
+        balance = self.result.get("aws_drain", {}).get("balance")
+        return (
+            bool(self.result.get("tech_support_skipped"))
+            or any(c.get("not_deleted") or c.get("skipped") or c.get("unverified") for c in cleanups)
+            or bool(balance and not balance.get("passed"))
         )
 
     def skip_tech_support(self, serial, reason):
@@ -1232,8 +1652,8 @@ class PanosRunner(StepRunner):
         baselines = self.result["pre_validation"]["traffic"]
         post = self.result.setdefault("post_validation", {})
         policy = r.validation_policy
-        if self.f5_drained():
-            # Drained on purpose: session and ARP counts are only meaningful after the F5 restore.
+        if self.f5_drained() or self.aws_drained():
+            # Drained on purpose: session and ARP counts are only meaningful after the restore.
             policy = policy.model_copy(update={"min_session_percent": None, "min_arp_percent": None})
         for serial in carriers:
             current = self.traffic(self.fw(serial))
@@ -1297,6 +1717,8 @@ class PanosRunner(StepRunner):
             steps.append(("preemption_disable", partial(self.preemption, "no")))
         if r.f5_drain:
             steps.append(("f5_drain", self.f5_drain))
+        if r.drains_aws():
+            steps.append(("aws_drain", self.aws_drain))
         for index, item in enumerate(plan):
             if index and r.stabilization_seconds:
                 # The first member passed validation; let the pair settle before touching its peer.
@@ -1308,6 +1730,9 @@ class PanosRunner(StepRunner):
         if r.f5_drain:
             steps.append(("f5_restore", self.f5_restore))
             steps.append(("validate_restored", lambda: self.validate("validate_restored", self.pair_sample)))
+        if r.drains_aws():
+            steps.append(("aws_restore", self.aws_restore))
+            steps.append(("aws_balance", self.aws_balance))
         if self.ha["enabled"]:
             steps.append(("validate_final", lambda: self.validate("validate_final", self.pair_sample)))
         return steps
@@ -1348,6 +1773,8 @@ class PanosRunner(StepRunner):
         # An unchanged firewall can take traffic again; an upgraded but unvalidated one stays drained.
         if unchanged and self.f5_drained():
             self.f5_restore()
+        if unchanged and self.aws_drained():
+            self.aws_restore(wait=False)
 
     def close(self):
         if self.panorama is not None:

@@ -1023,7 +1023,10 @@ class Store:
                 (job, time.time(), json.dumps(data)),
             )
 
-    def create_batch(self, batch, key, lock_key, kind="upgrade"):
+    def create_batch(
+        self, batch, key, lock_key, kind="upgrade", *, secret=None, secret_digest=None, secret_matches=None
+    ):
+        """With a secret, every member job gets its own encrypted copy (purged as that job finishes)."""
         payload = batch.model_dump_json(
             exclude={
                 key
@@ -1041,6 +1044,15 @@ class Store:
                     if old["request"] != payload:
                         raise Conflict("batch idempotency key has different parameters")
                     batch_id = old["id"]
+                    saved = db.execute(
+                        "SELECT s.secret,s.digest FROM job_secrets s JOIN batch_members m ON m.job=s.job "
+                        "WHERE m.batch=? LIMIT 1",
+                        (batch_id,),
+                    ).fetchone()
+                    if (saved is not None) != (secret is not None) or (
+                        saved is not None and (secret_matches is None or not secret_matches(saved))
+                    ):
+                        raise Conflict("batch idempotency key has different parameters")
                     return self._batch(db, batch_id)
             batch_id, now = str(uuid.uuid4()), time.time()
             db.execute("INSERT INTO batches VALUES (?,?,?,?)", (batch_id, payload, key, now))
@@ -1070,6 +1082,11 @@ class Store:
                     db.execute(
                         "INSERT INTO batch_members VALUES (?,?,?,?)", (job, batch_id, wave.wave, ordinal)
                     )
+                    if secret is not None:
+                        db.execute(
+                            "INSERT INTO job_secrets(job,secret,digest) VALUES (?,?,?)",
+                            (job, secret, secret_digest),
+                        )
                     ordinal += 1
             self.expire_pending(db, now)
             return self._batch(db, batch_id)

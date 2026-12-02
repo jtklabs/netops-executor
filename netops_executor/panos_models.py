@@ -1,10 +1,12 @@
 """PAN-OS firewall upgrades through Panorama: requests, policies and batches."""
 
+import ipaddress
+import json
 import re
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AwareDatetime, Field, SecretStr, field_validator, model_validator
 
 from .models import Model, Name, ScheduledRequest, UpgradeRequest
 
@@ -132,6 +134,158 @@ class F5Drain(Model):
         return self
 
 
+AwsRegion = Annotated[str, Field(pattern=r"^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$")]
+InstanceId = Annotated[str, Field(pattern=r"^i-[0-9a-f]{8,17}$")]
+VpcId = Annotated[str, Field(pattern=r"^vpc-[0-9a-f]{8,17}$")]
+LoadBalancerName = Annotated[str, Field(pattern=r"^[A-Za-z0-9-]{1,32}$")]
+TargetGroupArn = Annotated[
+    str,
+    Field(
+        pattern=r"^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:\d{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$"
+    ),
+]
+
+
+class AwsCredentials(Model):
+    """Temporary AWS credentials for one job, such as the output of aws sts assume-role.
+
+    Encrypted apart from the job's public request, never returned, and erased as soon as the job can
+    no longer run or resume. They must stay valid until the firewall is registered again.
+    """
+
+    access_key_id: str = Field(pattern=r"^[A-Z0-9]{16,128}$")
+    secret_access_key: SecretStr
+    session_token: SecretStr = Field(description="Required: only temporary credentials are accepted")
+    expiration: AwareDatetime | None = Field(
+        default=None,
+        description="When the credentials expire, as STS reports it. When given, the drain starts only if "
+        "they last at least aws_drain.drain_seconds plus aws_drain.credential_margin_seconds longer.",
+    )
+
+    @model_validator(mode="after")
+    def plausible(self):
+        for name, value, limit in (
+            ("secret_access_key", self.secret_access_key, 512),
+            ("session_token", self.session_token, 8192),
+        ):
+            text = value.get_secret_value()
+            if not text or len(text) > limit or any(c.isspace() or not c.isprintable() for c in text):
+                raise ValueError(f"{name} must be 1-{limit} printable characters without spaces")
+        return self
+
+    def secret(self):
+        """The bytes encrypted into the job's secret."""
+        return json.dumps(
+            {
+                "access_key_id": self.access_key_id,
+                "secret_access_key": self.secret_access_key.get_secret_value(),
+                "session_token": self.session_token.get_secret_value(),
+                "expiration": self.expiration.isoformat() if self.expiration else None,
+            },
+            sort_keys=True,
+        ).encode()
+
+
+class AwsDrain(Model):
+    """Take a firewall out of the Amazon load balancers (Gateway, Network or Application) that send it
+    traffic, for the upgrade.
+
+    The job finds every target group in regions where the firewall is a target: as its EC2 instance
+    (found from its management and interface addresses) or by those addresses. It deregisters exactly
+    those targets, waits drain_seconds, and registers the same targets again once the upgraded
+    firewall has validated. Then it waits for them to be healthy and, after balance_wait_seconds,
+    checks that the firewall's traffic has come back.
+    """
+
+    regions: list[AwsRegion] = Field(min_length=1, max_length=10, description="Regions to search")
+    instance_ids: list[InstanceId] = Field(
+        default_factory=list,
+        max_length=10,
+        description="The firewall's EC2 instance; default: the instance whose network interfaces carry the "
+        "firewall's management or interface addresses",
+    )
+    target_addresses: list[str] = Field(
+        default_factory=list,
+        max_length=100,
+        description="IP targets to drain in addition to those found, in any target group searched",
+    )
+    target_group_arns: list[TargetGroupArn] = Field(
+        default_factory=list, max_length=100, description="Search only these target groups"
+    )
+    load_balancer_names: list[LoadBalancerName] = Field(
+        default_factory=list,
+        max_length=100,
+        description="Search only target groups attached to these load balancers",
+    )
+    vpc_ids: list[VpcId] = Field(
+        default_factory=list,
+        max_length=20,
+        description="Look the firewall's addresses up only in these VPCs (for overlapping address space)",
+    )
+    drain_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=86400,
+        description="How long to wait after deregistering, for existing connections to finish, before "
+        "the install. The target group's own deregistration delay still applies on the AWS side.",
+    )
+    min_healthy_remaining: int = Field(
+        default=1,
+        ge=0,
+        le=1000,
+        description="Refuse to drain when fewer other healthy targets would be left in a target group; "
+        "per Availability Zone when cross-zone load balancing is off. 0 skips the check.",
+    )
+    healthy_timeout_seconds: int = Field(
+        default=600,
+        ge=30,
+        le=7200,
+        description="After registering again, how long the targets that were healthy before may take to "
+        "be healthy again",
+    )
+    balance_wait_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=86400,
+        description="After the targets are healthy, how long to wait before checking that traffic has "
+        "balanced back",
+    )
+    balance_metric: Literal["sessions", "throughput", "connections_per_second"] = Field(
+        default="sessions",
+        description="What the balance check compares with the firewall's own reading just before the "
+        "drain: active sessions, throughput (kbps) or new connections per second",
+    )
+    balance_percent: float = Field(
+        default=50,
+        gt=0,
+        le=100,
+        description="Balanced when the metric is back to at least this percent of its pre-drain reading",
+    )
+    on_unbalanced: Literal["warn", "fail"] = Field(
+        default="warn",
+        description="warn completes the job with warnings. fail ends it as recovery_required: it keeps its "
+        "locks, so a batch goes no further, until an operator resolves it. The firewall stays registered "
+        "either way.",
+    )
+    credential_margin_seconds: int = Field(
+        default=1800,
+        ge=0,
+        le=43200,
+        description="With aws_credentials.expiration, the credentials must outlast drain_seconds by this "
+        "much before the drain starts: time for the install, reboot and validation",
+    )
+
+    @model_validator(mode="after")
+    def addresses(self):
+        for address in self.target_addresses:
+            try:
+                ipaddress.ip_address(address)
+            except ValueError:
+                raise ValueError("target_addresses must be IP addresses") from None
+        self.regions = list(dict.fromkeys(self.regions))
+        return self
+
+
 def merged(base, override):
     """Batch overrides merge into nested defaults, so a per-serial F5 address keeps shared thresholds."""
     result = dict(base)
@@ -219,6 +373,18 @@ class PanosUpgradeRequest(UpgradeRequest):
     f5_drain: F5Drain | None = Field(
         default=None, description="Drain the related F5 before installing; standalone firewalls only"
     )
+    aws_drain: AwsDrain | None = Field(
+        default=None,
+        description="Deregister the firewall from the Amazon load balancer target groups it is in before "
+        "installing, and register it again after it validates; standalone firewalls only. Needs "
+        "aws_credentials.",
+    )
+    aws_credentials: AwsCredentials | None = Field(
+        default=None,
+        exclude=True,
+        description="Temporary AWS credentials for aws_drain, for this job only: encrypted apart from the "
+        "public request and erased when the job finishes",
+    )
     job_wait_timeout: int = Field(default=600, ge=0, le=7200)
     tech_support_timeout: int = Field(default=1800, ge=60, le=7200)
     commit_timeout: int = Field(default=900, ge=60, le=7200)
@@ -245,11 +411,20 @@ class PanosUpgradeRequest(UpgradeRequest):
         for address in self.management_addresses.values():
             if not re.fullmatch(r"[A-Za-z0-9:._-]{1,253}", address):
                 raise ValueError("management_addresses values must be hostnames or IP addresses")
+        if self.f5_drain and self.aws_drain:
+            raise ValueError("choose f5_drain or aws_drain, not both")
+        if self.aws_credentials and not self.aws_drain:
+            raise ValueError("aws_credentials are only used by aws_drain")
         return self
+
+    def drains_aws(self):
+        return self.aws_drain is not None and not self.stage_only
 
     def device_steps(self):
         """Steps per member; an HA pair runs them for each member that is not on the target."""
-        steps = ["discover_ha", "prevalidate"]
+        steps = (
+            ["discover_ha"] + (["aws_discover_target_groups"] if self.drains_aws() else []) + ["prevalidate"]
+        )
         if (self.config_backup or self.tech_support) and not self.stage_only:
             steps += ["backup"]
         if self.clean_old_images:
@@ -264,10 +439,12 @@ class PanosUpgradeRequest(UpgradeRequest):
             return steps
         preemption = self.ha_policy.disable_preemption
         drain = self.f5_drain is not None
+        aws = self.aws_drain is not None
         return (
             steps
             + (["ha_disable_preemption_and_commit"] if preemption else [])
             + (["f5_disable_virtual_addresses_and_drain"] if drain else [])
+            + (["aws_deregister_targets_and_drain"] if aws else [])
             + [
                 "ha_suspend_or_handoff_with_survivor_validation",
                 "install",
@@ -278,6 +455,7 @@ class PanosUpgradeRequest(UpgradeRequest):
             ]
             + (["ha_restore_preemption_and_commit"] if preemption else [])
             + (["f5_restore_virtual_addresses", "validate_restored"] if drain else [])
+            + (["aws_register_targets_and_wait_healthy", "aws_validate_traffic_balance"] if aws else [])
             + ["validate_final"]
         )
 
@@ -351,9 +529,21 @@ class PanosBatch(ScheduledRequest):
     defaults: dict = Field(default_factory=dict)
     overrides: dict[str, dict] = Field(default_factory=dict)
     waves: list[PanosWave] = Field(min_length=1, max_length=100)
+    aws_credentials: AwsCredentials | None = Field(
+        default=None,
+        exclude=True,
+        description="Temporary AWS credentials for every aws_drain in the batch: encrypted into each "
+        "firewall's job, never stored with the batch, erased as each job finishes. They must stay valid "
+        "until the batch's last firewall is registered again.",
+    )
 
     @model_validator(mode="after")
     def valid(self):
+        if "aws_credentials" in self.defaults or any("aws_credentials" in o for o in self.overrides.values()):
+            # defaults and overrides are stored as sent; credentials never are.
+            raise ValueError(
+                "send aws_credentials at the top level of the batch, not in defaults or overrides"
+            )
         numbers = [w.wave for w in self.waves]
         if numbers != sorted(set(numbers)):
             raise ValueError("waves must be unique and increasing")
