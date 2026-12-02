@@ -55,6 +55,7 @@ KINDS = {
     "opengear_upgrade": "Opengear upgrade",
     "password_rotation": "Password rotation",
     "panorama_password_rotation": "Panorama password rotation",
+    "panos_tech_support": "PAN-OS tech support",
     "ssh": "SSH job",
     "http": "HTTP job",
     "cipher_scan": "Cipher scan",

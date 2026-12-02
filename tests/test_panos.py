@@ -42,6 +42,7 @@ class FakeFirewall:
         self.corrupt = False
         self.direct_exports = 0
         self.tech_support_fails = False
+        self.export_polls = 0  # status polls before a tech support file is ready
         self.sync_enabled, self.sync_override = "yes", None
         self.installed = None
         self.jobs = {}
@@ -120,6 +121,9 @@ class FakeFirewall:
         if form["type"] == "export":
             assert form["category"] == "tech-support"
             if form.get("action") == "status":
+                if self.export_polls > 0:
+                    self.export_polls -= 1
+                    return "<job><status>ACT</status><progress>50</progress></job>"
                 return "<job><status>FIN</status><resultfile>//tmp/techsupport.tgz</resultfile></job>"
             if form.get("action") == "get":
                 return b"tech-support-archive"
@@ -272,6 +276,7 @@ class FakePanorama:
         self.base_files = set()
         self.download_wait = None
         self.upload_result = "OK"
+        self.contacted = 0  # requests that reached Panorama itself
 
     def add(self, *firewalls):
         for fw in firewalls:
@@ -388,6 +393,10 @@ class FakePanorama:
             if isinstance(body, bytes):
                 return httpx.Response(200, content=body, headers={"content-type": "application/octet-stream"})
             return httpx.Response(200, text=f'<response status="success"><result>{body}</result></response>')
+        if form.get("type") == ["op"]:
+            # Operational commands on the firewall itself, such as show system info.
+            body = fw.handle(form["cmd"][0])
+            return httpx.Response(200, text=f'<response status="success"><result>{body}</result></response>')
         assert request.url.params["type"] == "import" and request.url.params["category"] == "software"
         filename = re.search(rb'filename="([^"]+)"', request.content).group(1).decode()
         payload = request.content.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
@@ -402,6 +411,7 @@ class FakePanorama:
     def __call__(self, request):
         if request.url.host != "panorama.example":
             return self.direct(request)
+        self.contacted += 1
         if request.method == "GET":
             assert request.headers["x-pan-key"] == "panorama-secret"
             if self.reject_probe:

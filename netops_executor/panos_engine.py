@@ -141,6 +141,7 @@ def old_images(listing, running, needed, target):
 class PanosRunner(StepRunner):
     device_errors = (PanosError,)
     error = PanosError
+    model = PanosUpgradeRequest
 
     def __init__(
         self, settings, store, job, worker, panorama=None, sleep=time.sleep, clock=time.monotonic, f5=None
@@ -153,7 +154,10 @@ class PanosRunner(StepRunner):
 
     def setup(self):
         # Inside run(): a removed Panorama target or credential fails this job, never the worker.
-        self.request = PanosUpgradeRequest.model_validate(self.job["request"])
+        self.request = self.model.model_validate(self.job["request"])
+        self.open_panorama()
+
+    def open_panorama(self):
         if self.panorama is None:
             if self.request.panorama not in self.settings.http_targets:
                 raise PanosError("Panorama HTTP target is not configured: " + self.request.panorama)
