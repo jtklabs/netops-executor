@@ -30,7 +30,7 @@ from .metrics import render_metrics
 from .models import Email, JobRequest, Model, Name, Queue, RecoveryResolution, RollbackRequest
 from .notify import EmailSender, Permanent
 from .opengear_models import OpengearBatch, OpengearUpgradeRequest
-from .panos_models import PanosBatch, PanosUpgradeRequest
+from .panos_models import PanosBatch, PanosTechSupportRequest, PanosUpgradeRequest
 from .password_devices import check_password_syntax
 from .password_models import (
     API_PLATFORMS,
@@ -65,6 +65,7 @@ class JobResponse(Model):
         "opengear_upgrade",
         "password_rotation",
         "panorama_password_rotation",
+        "panos_tech_support",
     ]
     queue: Queue
     parent: str | None
@@ -1303,6 +1304,38 @@ def create_app(settings=None):
             store.create_batch(
                 request, idempotency_key, lambda serial: "panos:" + serial, kind="panos_upgrade"
             )
+        )
+
+    @app.post(
+        "/api/v1/panos/tech-support/jobs",
+        dependencies=authenticated,
+        status_code=202,
+        response_model=JobResponse,
+        tags=panos_tags,
+        summary="Collect one PAN-OS firewall's tech support file, directly from the firewall",
+        description="Generates the tech support file on the firewall and downloads it from the firewall's own "
+        "management API (Panorama cannot export it for a managed firewall). Panorama is asked only for the "
+        "firewall's management address, and not at all when address is given. The job checks that the "
+        "firewall answers with the requested serial, changes nothing, and waits for any other job holding "
+        "the firewall, such as an upgrade. Poll GET /api/v1/jobs/{job_id}; download the file from "
+        "result.tech_support.download (GET /api/v1/jobs/{job_id}/artifacts/{name}). Supports Idempotency-Key.",
+    )
+    def panos_tech_support(
+        request: PanosTechSupportRequest,
+        idempotency_key: Annotated[str | None, Header(min_length=1, max_length=160)] = None,
+    ):
+        if request.address is None and request.panorama not in settings.http_targets:
+            raise HTTPException(422, "unknown Panorama HTTP target; set address or a configured panorama")
+        if request.backup_directory:
+            try:
+                under(settings.backup_root, request.backup_directory)
+            except ValueError:
+                raise HTTPException(422, "backup directory escapes BACKUP_ROOT") from None
+        return store.submit(
+            request.model_dump(mode="json"),
+            "panos:" + request.serial,
+            idempotency_key,
+            kind="panos_tech_support",
         )
 
     eos_tags = ["EOS upgrades"]

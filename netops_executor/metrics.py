@@ -17,6 +17,7 @@ JOB_KINDS = (
     "cipher_scan",
     "password_rotation",
     "panorama_password_rotation",
+    "panos_tech_support",
 )
 RESULTS = {
     "succeeded": "pass",

@@ -155,7 +155,31 @@ class Jobs:
         """
         return job_id(self.op(cmd, timeout=timeout))
 
-    def tech_support(self, destination, timeout, wait, clock=time.monotonic):
+    def system_info(self):
+        system = self.op(SYSTEM_INFO).find("system")
+        if system is None:
+            raise PanosError("show system info returned no system element")
+        info = {
+            key.replace("-", "_"): text(system, key)
+            for key in (
+                "hostname",
+                "serial",
+                "model",
+                "sw-version",
+                "app-version",
+                "threat-version",
+                "av-version",
+                "uptime",
+                "operational-mode",
+                "multi-vsys",
+            )
+        }
+        if not info["sw_version"]:
+            raise PanosError("show system info returned no sw-version")
+        info["uptime_seconds"] = uptime_seconds(info["uptime"])
+        return info
+
+    def tech_support(self, destination, timeout, wait, clock=time.monotonic, downloading=None):
         """Generate a tech support file and stream it to destination; return its size.
 
         Use the firewall's own management API: Panorama does not export a managed firewall's tech
@@ -172,6 +196,8 @@ class Jobs:
             if clock() > deadline:
                 raise PanosError("tech support generation did not finish before timeout")
             wait(15)
+        if downloading:
+            downloading()
         size = self.request(
             {**export, "action": "get", "job-id": str(job)},
             timeout=timeout,
@@ -398,30 +424,6 @@ class Firewall(Jobs):
     def commit(self):
         """Commit the candidate configuration once and return the commit job ID."""
         return job_id(self.request({"type": "commit", "cmd": COMMIT}, timeout=120))
-
-    def system_info(self):
-        system = self.op(SYSTEM_INFO).find("system")
-        if system is None:
-            raise PanosError("show system info returned no system element")
-        info = {
-            key.replace("-", "_"): text(system, key)
-            for key in (
-                "hostname",
-                "serial",
-                "model",
-                "sw-version",
-                "app-version",
-                "threat-version",
-                "av-version",
-                "uptime",
-                "operational-mode",
-                "multi-vsys",
-            )
-        }
-        if not info["sw_version"]:
-            raise PanosError("show system info returned no sw-version")
-        info["uptime_seconds"] = uptime_seconds(info["uptime"])
-        return info
 
     def chassis_ready(self):
         return "".join(self.op(CHASSIS_READY).itertext()).strip().lower() == "yes"

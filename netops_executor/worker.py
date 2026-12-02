@@ -16,6 +16,7 @@ from .iosxe_engine import IosxeRunner
 from .models import POOLS, QUEUES
 from .opengear_engine import OpengearRunner
 from .panos_engine import PanosRunner
+from .panos_tech_support import PanosTechSupportRunner
 from .password_engine import PasswordRotationRunner
 from .password_fleet import PanoramaRotationRunner
 from .snmp import SnmpRunner
@@ -76,6 +77,8 @@ def process(settings, store, job, worker):
             if job["kind"] == "password_rotation"
             else PanoramaRotationRunner
             if job["kind"] == "panorama_password_rotation"
+            else PanosTechSupportRunner
+            if job["kind"] == "panos_tech_support"
             else Runner
         )
         runner(settings, store, job, worker).run()

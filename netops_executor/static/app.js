@@ -527,6 +527,11 @@ const examples = {
     allowed_source_versions: ["10.2.9-h1"],
     f5_drain: { device: "192.0.2.51", remaining_connections: 50 },
   },
+  "panos/tech-support/jobs": {
+    serial: "007951000123456",
+    address: "192.0.2.60",
+    backup_directory: "tac/case-0123",
+  },
   "password-rotation/jobs": {
     queue: "priority",
     device: "192.0.2.72",

@@ -282,6 +282,60 @@ class PanosUpgradeRequest(UpgradeRequest):
         )
 
 
+class PanosTechSupportRequest(ScheduledRequest):
+    """Generate a firewall's tech support file and download it from the firewall itself.
+
+    Panorama cannot export a managed firewall's tech support file, so the file always comes from
+    the firewall's own management API. Panorama is asked only for the firewall's management
+    address, and only when address is not given.
+    """
+
+    serial: Serial = Field(description="The firewall's serial; the job checks the firewall answers with it")
+    address: str | None = Field(
+        default=None,
+        description="Firewall management hostname or IP address. Default: the ip-address Panorama reports "
+        "for the serial. When given, Panorama is not contacted at all.",
+    )
+    panorama: Name = Field(
+        default="panorama", description="HTTP target ID of the Panorama to look the address up in"
+    )
+    credential_profiles: list[Name] | None = Field(
+        default=None, min_length=1, max_length=10, description="Panorama API key profiles, for the lookup"
+    )
+    firewall_credential_profiles: list[Name] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=10,
+        description="HTTP API key profiles for the firewall's own management API; default profiles whose "
+        "targets name the serial or address",
+    )
+    backup_directory: str | None = Field(
+        default=None,
+        max_length=240,
+        description="Directory under NETOPS_BACKUP_ROOT for the file; default panos/<serial>",
+    )
+    tech_support_timeout: int = Field(
+        default=1800, ge=60, le=7200, description="Time allowed to generate and download the file"
+    )
+
+    @model_validator(mode="after")
+    def coherent(self):
+        if self.address is not None and not re.fullmatch(r"[A-Za-z0-9:._-]{1,253}", self.address):
+            raise ValueError("address must be a hostname or IP address")
+        if self.backup_directory is not None:
+            p = PurePosixPath(self.backup_directory)
+            if p.is_absolute() or ".." in p.parts or not p.parts:
+                raise ValueError("backup_directory must be a relative directory under BACKUP_ROOT")
+        return self
+
+    def plan(self):
+        return (["panorama_address_lookup"] if self.address is None else []) + [
+            "connect_and_verify_serial",
+            "generate_tech_support",
+            "download_tech_support",
+        ]
+
+
 class PanosWave(Model):
     wave: int = Field(ge=1)
     upgrade_at_a_time: int = Field(default=1, ge=1, le=100)

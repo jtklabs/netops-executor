@@ -23,6 +23,9 @@ UPGRADE_KINDS = (
 )
 
 
+# Jobs that only read from devices: a lost worker fails them and releases their locks.
+READ_ONLY_KINDS = "'snmp_walk','cipher_scan','panos_tech_support'"
+
 # Request fields renamed since a job was saved: earlier name -> current name.
 RENAMED_FLAGS = {"cleanup_images": "clean_old_images", "remove_inactive": "clean_old_images"}
 
@@ -50,7 +53,7 @@ def default_queue(kind):
     """Recovery and account rotation are priority; upgrades get their own pool; other work is bulk."""
     return (
         "priority"
-        if kind in ("rollback", "password_rotation", "panorama_password_rotation")
+        if kind in ("rollback", "password_rotation", "panorama_password_rotation", "panos_tech_support")
         else "upgrade"
         if kind in UPGRADE_KINDS
         else "scheduled"
@@ -852,7 +855,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             self.expire_pending(db, time.time())
             stale = db.execute(
-                "SELECT id,kind,result FROM jobs WHERE kind IN ('snmp_walk','cipher_scan') AND status='running' AND heartbeat<?",
+                f"SELECT id,kind,result FROM jobs WHERE kind IN ({READ_ONLY_KINDS}) AND status='running' AND heartbeat<?",
                 (time.time() - seconds,),
             ).fetchall()
             for row in stale:
@@ -860,6 +863,9 @@ class Store:
                 result["error"] = "SNMP worker heartbeat expired; partial results retained"
                 if row["kind"] == "cipher_scan":
                     result.update(error_code="worker_lost", error="cipher scan worker heartbeat expired")
+                if row["kind"] == "panos_tech_support":
+                    # Reading a file changed nothing: fail and release the firewall for other jobs.
+                    result.update(error_code="worker_lost", error="worker lost while collecting tech support")
                 for item in result.get("oids", []):
                     if item["status"] in ("pending", "running"):
                         item.update(status="failed", error="worker heartbeat expired")
@@ -871,8 +877,8 @@ class Store:
                 db.execute("DELETE FROM resources WHERE job=?", (row["id"],))
             # Locks deliberately survive stale SSH workers: do not run a second job on an ambiguous device.
             db.execute(
-                """UPDATE jobs SET status='recovery_required',updated=?
-                WHERE status='running' AND kind NOT IN ('snmp_walk','cipher_scan') AND heartbeat<?""",
+                f"""UPDATE jobs SET status='recovery_required',updated=?
+                WHERE status='running' AND kind NOT IN ({READ_ONLY_KINDS}) AND heartbeat<?""",
                 (time.time(), time.time() - seconds),
             )
 

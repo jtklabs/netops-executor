@@ -1228,6 +1228,36 @@ settings come from a Panorama template, this leaves a local override equal to th
 template value. Mixed-version pairs may not synchronize sessions across a
 feature-release difference, so a handoff can drop sessions.
 
+### Tech support file on its own
+
+`POST /api/v1/panos/tech-support/jobs` collects one firewall's tech support file without
+an upgrade, for a TAC case for example. Panorama cannot export a managed firewall's tech
+support file, so the job always generates it on the firewall and downloads it from the
+firewall's own management API:
+
+```json
+{"serial": "007951000123456", "address": "192.0.2.60", "backup_directory": "tac/case-0123"}
+```
+
+1. **Find the firewall.** `address` is its management hostname or IP. Without it, the job
+   asks Panorama (`panorama`, default `panorama`) for the `ip-address` it reports for the
+   serial; with it, Panorama is not contacted at all.
+2. **Connect directly and check the serial.** `show system info` on the firewall must
+   report the requested serial, so a wrong address fails before anything is generated.
+   The firewall's API key comes from `firewall_credential_profiles`, or a profile whose
+   `targets` name the serial or address; TLS is pinned as for upgrades.
+3. **Generate and download.** `type=export&category=tech-support` starts the file on the
+   firewall; the job polls it (`tech_support_timeout`, default 1800 seconds) and streams it
+   to `NETOPS_BACKUP_ROOT/<backup_directory or panos/<serial>>/<job>-<serial>-techsupport.tgz`.
+   A failed or cancelled collection keeps no partial file.
+
+`result.tech_support` gives the file's `name`, `bytes`, `sha256` and `download` path
+(`GET /api/v1/jobs/{id}/artifacts/{name}`); `result.firewall` records the address used
+and the firewall's hostname, model and version. The job changes nothing, runs in the
+`priority` queue and holds `panos:<serial>`, so it waits for an upgrade of that firewall
+or its HA pair to finish. A lost worker fails it and frees the firewall instead of
+leaving it held for recovery.
+
 ## Arista EOS upgrades
 
 EOS jobs run over the same audited SSH session as `arista_eos` SSH jobs (encrypted SSH
