@@ -1240,7 +1240,7 @@ deregisters it before the install, and registers it again after it has validated
     "regions": ["us-east-1"],
     "drain_seconds": 300,
     "balance_wait_seconds": 600,
-    "balance_percent": 60
+    "session_tolerance_percent": 25
   },
   "aws_credentials": {
     "access_key_id": "ASIA...",
@@ -1296,8 +1296,7 @@ target group therefore never drain at the same time, whatever `upgrade_at_a_time
 | `min_healthy_remaining` | Default 1: refuse to drain when fewer other healthy targets would be left in a target group. With cross-zone load balancing off, this applies per Availability Zone of the firewall's targets. 0 skips the check |
 | `healthy_timeout_seconds` | Default 600: after registering again, how long targets that were healthy before may take to be healthy |
 | `balance_wait_seconds` | Default 300: after they are healthy, how long to wait before the balance check |
-| `balance_metric` | `sessions` (default), `throughput` (kbps) or `connections_per_second`, from `show session info` |
-| `balance_percent` | Default 50: balanced when the metric is back to at least this percent of its reading just before the drain |
+| `session_tolerance_percent` | Default 25: balanced when the firewall's active sessions (`show session info`) are within this percent of its count just before the drain, above or below. With 25 and 1000 sessions before, 750–1250 passes |
 | `on_unbalanced` | `warn` (default) completes with warnings. `fail` ends `recovery_required`, keeping the locks so a batch stops, until an operator resolves it. The firewall stays registered either way |
 | `credential_margin_seconds` | Default 1800; see above |
 
@@ -1307,7 +1306,7 @@ Sequence:
    needs the upgrade. They check the credential expiry and each target group's
    remaining healthy capacity.
 2. **Drain.** After staging, the job checks capacity again with fresh target health
-   and records the firewall's session info. It then deregisters each of its targets
+   and records the firewall's active session count. It then deregisters each of its targets
    that is registered, recording each before the call, and waits `drain_seconds`. The
    wait reports the time left and the session count, and can be cancelled. Each
    target group's own deregistration delay still applies on the AWS side; it is
@@ -1316,9 +1315,11 @@ Sequence:
    ARP thresholds are skipped while the firewall is drained.
 4. **Register and check.** The job registers exactly the targets it deregistered,
    with the same port and, for IP targets, zone. It waits for those that were healthy
-   before to be healthy again. After `balance_wait_seconds` it reads the metric three
-   times, 10 seconds apart, and compares the median with the pre-drain reading. It
-   also checks that the targets are still healthy.
+   before to be healthy again. After `balance_wait_seconds` it reads the firewall's
+   active sessions three times, 10 seconds apart, and checks the median is within
+   `session_tolerance_percent` of the count before the drain. It also checks that the
+   targets are still healthy. A firewall with no sessions before the drain passes, with
+   a note.
 5. **Stabilization.** `stabilization_seconds` then holds the locks as usual.
 
 On a failure or cancel before the install, the targets are registered again and the
@@ -1331,8 +1332,9 @@ the gate continues to the restore.
 - the identity used and the instance found in each region;
 - the target groups with their load balancers, cross-zone setting and targets;
 - `deregistered` and `pending_restore`;
-- the session readings before and after the drain;
-- `balance`, with the samples, percent and any problems.
+- `sessions_before_drain` and `sessions_after_drain`;
+- `balance`, with the samples, the median `sessions`, `change_percent` (such as -12.5)
+  and any problems.
 
 After `recovery_required`, `pending_restore` lists each target still to register,
 with its target group ARN, ID, port and zone, so it can be registered by hand.

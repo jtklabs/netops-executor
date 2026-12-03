@@ -194,7 +194,8 @@ class AwsDrain(Model):
     (found from its management and interface addresses) or by those addresses. It deregisters exactly
     those targets, waits drain_seconds, and registers the same targets again once the upgraded
     firewall has validated. Then it waits for them to be healthy and, after balance_wait_seconds,
-    checks that the firewall's traffic has come back.
+    checks that the firewall's active sessions are within session_tolerance_percent of its count
+    just before the drain.
     """
 
     regions: list[AwsRegion] = Field(min_length=1, max_length=10, description="Regions to search")
@@ -247,19 +248,15 @@ class AwsDrain(Model):
         default=300,
         ge=0,
         le=86400,
-        description="After the targets are healthy, how long to wait before checking that traffic has "
-        "balanced back",
+        description="After the targets are healthy, how long to wait before comparing the firewall's "
+        "sessions with its count before the drain",
     )
-    balance_metric: Literal["sessions", "throughput", "connections_per_second"] = Field(
-        default="sessions",
-        description="What the balance check compares with the firewall's own reading just before the "
-        "drain: active sessions, throughput (kbps) or new connections per second",
-    )
-    balance_percent: float = Field(
-        default=50,
+    session_tolerance_percent: float = Field(
+        default=25,
         gt=0,
         le=100,
-        description="Balanced when the metric is back to at least this percent of its pre-drain reading",
+        description="Balanced when the firewall's active sessions are within this percent (above or "
+        "below) of its count just before the drain",
     )
     on_unbalanced: Literal["warn", "fail"] = Field(
         default="warn",

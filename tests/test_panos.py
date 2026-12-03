@@ -63,7 +63,7 @@ class FakeFirewall:
         self.bgp_after_upgrade = None
         self.tunnels = {"branch-1": "active"}
         # show session info: an int, or a callable for readings that change during a job
-        self.sessions, self.kbps, self.cps = 1000, 8000, 40
+        self.sessions = 1000
         self.addresses = ["10.0.1.10", "10.0.2.10"]  # dataplane addresses (show interface all)
         self.writes = []
         self.log = []
@@ -233,7 +233,7 @@ class FakeFirewall:
             )
         if cmd == panos.SESSIONS:
             sessions = self.sessions() if callable(self.sessions) else self.sessions
-            return f"<num-active>{sessions}</num-active><kbps>{self.kbps}</kbps><cps>{self.cps}</cps>"
+            return f"<num-active>{sessions}</num-active>"
         if cmd == panos.INTERFACE_ADDRESSES:
             return (
                 "<ifnet>"

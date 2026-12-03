@@ -257,9 +257,10 @@ def test_drains_before_install_and_restores_after_validation(settings, store, pa
     assert drain["target_groups"][0]["load_balancers"] == [{"name": "fw-gwlb", "type": "gateway"}]
     assert not drain["target_groups"][0]["cross_zone"]
     assert drain["restored"] and drain["pending_restore"] == []
-    assert drain["before_drain"]["sessions"] == 1000 and drain["after_drain"]["sessions"] == 40
+    assert drain["sessions_before_drain"] == 1000 and drain["sessions_after_drain"] == 40
     balance = drain["balance"]
-    assert balance["passed"] and balance["percent"] == 90.0 and balance["required_percent"] == 50
+    assert balance["passed"] and balance["sessions"] == 900 and balance["change_percent"] == -10.0
+    assert balance["tolerance_percent"] == 25
     steps = job["result"]["completed_steps"]
     assert (
         steps.index("aws_drain")
@@ -356,10 +357,10 @@ def test_traffic_that_does_not_come_back_is_reported(settings, store, panorama, 
     assert job["status"] == "completed_with_warnings", job["result"]
     balance = job["result"]["aws_drain"]["balance"]
     assert not balance["passed"] and balance["samples"] == [200, 200, 200]
-    assert "sessions is 200, 20.0% of 1000 before the drain" in balance["problems"][0]
+    assert "200 sessions is -80.0% from 1000 before the drain; within 25% required" in balance["problems"][0]
     aws.writes.clear()
     again(aws.fw)
-    submit(api, on_unbalanced="fail", balance_metric="sessions")
+    submit(api, on_unbalanced="fail")
     job = work(settings, store, aws=aws)
     # The upgraded firewall stays registered; the job holds its locks (a batch goes no further)
     # until an operator resolves it.
@@ -369,12 +370,38 @@ def test_traffic_that_does_not_come_back_is_reported(settings, store, panorama, 
     assert job["result"]["aws_drain"]["pending_restore"] == []
 
 
-def test_throughput_can_be_the_balance_metric(settings, store, panorama, aws, api):
-    aws.fw.kbps = 8000
-    submit(api, balance_metric="throughput", balance_percent=90)
+@pytest.mark.parametrize(
+    "after,tolerance,passed",
+    [
+        (800, 25, True),  # -20%
+        (750, 25, True),  # -25%: on the boundary
+        (740, 25, False),  # -26%
+        (1300, 25, False),  # +30%: more than before is outside the tolerance too
+        (1300, 40, True),
+    ],
+)
+def test_sessions_must_be_within_the_tolerance_either_way(
+    settings, store, panorama, aws, api, after, tolerance, passed
+):
+    aws.fw.sessions = lambda: 1000 if not aws.writes or aws.writes[-1][0] == "deregister" else after
+    submit(api, session_tolerance_percent=tolerance)
     job = work(settings, store, aws=aws)
-    assert job["status"] == "succeeded", job["result"]
-    assert job["result"]["aws_drain"]["balance"]["percent"] == 100.0
+    assert job["status"] == ("succeeded" if passed else "completed_with_warnings"), job["result"]
+    balance = job["result"]["aws_drain"]["balance"]
+    assert balance["passed"] is passed and balance["sessions"] == after
+    assert balance["change_percent"] == round(100 * (after - 1000) / 1000, 1)
+
+
+def test_the_tolerance_is_a_percent():
+    base = {"serial": SERIAL, "target_version": TARGET, "allowed_source_versions": ["10.2.9-h1"]}
+    for bad in (0, 101):
+        with pytest.raises(ValueError):
+            PanosUpgradeRequest.model_validate(
+                {**base, "aws_drain": {"regions": [REGION], "session_tolerance_percent": bad}}
+            )
+    for removed in ("balance_metric", "balance_percent"):
+        with pytest.raises(ValueError, match="Extra inputs"):
+            PanosUpgradeRequest.model_validate({**base, "aws_drain": {"regions": [REGION], removed: 1}})
 
 
 def test_a_target_unhealthy_before_the_drain_is_registered_but_not_waited_for(

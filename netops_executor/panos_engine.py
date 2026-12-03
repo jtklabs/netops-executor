@@ -766,8 +766,8 @@ class PanosRunner(StepRunner):
         self.checkpoint()
         self.aws_check_expiry()
         current = self.aws_check_capacity()
-        state["before_drain"] = self.fw(serial).session_info()
-        self.event("aws_drain_snapshot", **state["before_drain"])
+        state["sessions_before_drain"] = self.fw(serial).session_count()
+        self.event("aws_drain_snapshot", sessions=state["sessions_before_drain"])
         for group in state["target_groups"]:
             registered = current[group["arn"]]
             leaving = [
@@ -808,16 +808,16 @@ class PanosRunner(StepRunner):
             if sampled is None or self.clock() - sampled >= 30:
                 sampled = self.clock()
                 try:
-                    sessions = self.fw(serial).session_info()["sessions"]
+                    sessions = self.fw(serial).session_count()
                 except PanosError:
                     sessions = None
             self.report("aws_drain", serial, remaining_seconds=math.ceil(left), sessions=sessions)
             self.wait(min(15, left))
         try:
-            state["after_drain"] = self.fw(serial).session_info()
+            state["sessions_after_drain"] = self.fw(serial).session_count()
         except PanosError:
-            state["after_drain"] = None
-        self.event("aws_drain_completed", seconds=drain.drain_seconds, after=state["after_drain"])
+            state["sessions_after_drain"] = None
+        self.event("aws_drain_completed", seconds=drain.drain_seconds, sessions=state["sessions_after_drain"])
 
     def aws_restore(self, wait=True):
         """Register exactly the targets this job deregistered, then wait for those that were healthy."""
@@ -865,15 +865,14 @@ class PanosRunner(StepRunner):
         self.event("aws_restored", targets=len(state["deregistered"]))
 
     def aws_balance(self):
-        """After balance_wait_seconds, check the firewall carries traffic again: the median of three
-        readings against its own reading just before the drain."""
+        """After balance_wait_seconds, the firewall's active sessions (the median of three readings)
+        must be within session_tolerance_percent of its count just before the drain."""
         drain, state, serial = self.request.aws_drain, self.result["aws_drain"], self.request.serial
-        metric = drain.balance_metric
-        before = (state.get("before_drain") or {}).get(metric)
+        before = state.get("sessions_before_drain")
+        tolerance = drain.session_tolerance_percent
         record = state["balance"] = {
-            "metric": metric,
-            "before_drain": before,
-            "required_percent": drain.balance_percent,
+            "sessions_before_drain": before,
+            "tolerance_percent": tolerance,
             "wait_seconds": drain.balance_wait_seconds,
         }
         try:
@@ -883,7 +882,10 @@ class PanosRunner(StepRunner):
                 if index:
                     self.checkpoint()
                     self.wait(10)
-                samples.append(self.fw(serial).session_info().get(metric))
+                try:
+                    samples.append(self.fw(serial).session_count())
+                except PanosError:
+                    samples.append(None)
         except CancelRequested:
             # The firewall is upgraded, validated and registered: a cancel only skips the check.
             record["skipped"] = "cancel requested"
@@ -902,17 +904,17 @@ class PanosRunner(StepRunner):
         record.update(samples=samples, unhealthy_targets=unhealthy)
         problems = ["targets no longer healthy: " + ", ".join(unhealthy[:20])] if unhealthy else []
         if not values:
-            problems.append("the firewall did not report " + metric)
+            problems.append("the firewall did not report its session count")
         elif not before:
-            record["after"] = values[len(values) // 2]
-            record["note"] = "no traffic before the drain to compare with"
+            record["sessions"] = values[len(values) // 2]
+            record["note"] = "no sessions before the drain to compare with"
         else:
-            record["after"] = values[len(values) // 2]
-            record["percent"] = round(100 * record["after"] / before, 1)
-            if record["percent"] < drain.balance_percent:
+            after = record["sessions"] = values[len(values) // 2]
+            change = record["change_percent"] = round(100 * (after - before) / before, 1)
+            if abs(change) > tolerance:
                 problems.append(
-                    f"{metric} is {record['after']}, {record['percent']}% of {before} before the drain; "
-                    f"at least {drain.balance_percent}% required"
+                    f"{after} sessions is {change:+}% from {before} before the drain; "
+                    f"within {tolerance:g}% required"
                 )
         record["passed"] = not problems
         if problems:

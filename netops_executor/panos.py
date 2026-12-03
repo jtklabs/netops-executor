@@ -515,21 +515,6 @@ class Firewall(Jobs):
             raise PanosError("show session info returned no num-active")
         return int(value)
 
-    def session_info(self):
-        """Active sessions plus throughput (kbps) and new connections per second where reported."""
-        result = self.op(SESSIONS)
-        values = {}
-        for key, name in (
-            ("sessions", "num-active"),
-            ("throughput", "kbps"),
-            ("connections_per_second", "cps"),
-        ):
-            if text(result, name).isdigit():
-                values[key] = int(text(result, name))
-        if "sessions" not in values:
-            raise PanosError("show session info returned no num-active")
-        return values
-
     def addresses(self):
         """IP addresses on the firewall's logical interfaces (show interface all)."""
         found = set()
