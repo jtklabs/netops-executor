@@ -24,7 +24,7 @@ UPGRADE_KINDS = (
 
 
 # Jobs that only read from devices: a lost worker fails them and releases their locks.
-READ_ONLY_KINDS = "'snmp_walk','cipher_scan','panos_tech_support'"
+READ_ONLY_KINDS = "'snmp_walk','cipher_scan','panos_tech_support','panos_aws_check'"
 
 # Request fields renamed since a job was saved: earlier name -> current name.
 RENAMED_FLAGS = {"cleanup_images": "clean_old_images", "remove_inactive": "clean_old_images"}
@@ -53,7 +53,14 @@ def default_queue(kind):
     """Recovery and account rotation are priority; upgrades get their own pool; other work is bulk."""
     return (
         "priority"
-        if kind in ("rollback", "password_rotation", "panorama_password_rotation", "panos_tech_support")
+        if kind
+        in (
+            "rollback",
+            "password_rotation",
+            "panorama_password_rotation",
+            "panos_tech_support",
+            "panos_aws_check",
+        )
         else "upgrade"
         if kind in UPGRADE_KINDS
         else "scheduled"
@@ -866,6 +873,8 @@ class Store:
                 if row["kind"] == "panos_tech_support":
                     # Reading a file changed nothing: fail and release the firewall for other jobs.
                     result.update(error_code="worker_lost", error="worker lost while collecting tech support")
+                if row["kind"] == "panos_aws_check":
+                    result.update(error_code="worker_lost", error="worker lost during the AWS drain check")
                 for item in result.get("oids", []):
                     if item["status"] in ("pending", "running"):
                         item.update(status="failed", error="worker heartbeat expired")

@@ -457,6 +457,47 @@ class PanosUpgradeRequest(UpgradeRequest):
         )
 
 
+class PanosAwsCheckRequest(ScheduledRequest):
+    """Check, without changing anything, what aws_drain would do for one standalone firewall.
+
+    Takes the same serial, panorama, management_addresses, aws_drain and aws_credentials as an
+    upgrade. Uses only read-only calls: it proves the credentials, the network path to AWS and the
+    describe permissions, and reports the target groups and targets an upgrade would drain, the
+    capacity check and how long the credentials have left. It cannot prove the DeregisterTargets
+    and RegisterTargets permissions without using them.
+    """
+
+    serial: Serial
+    panorama: Name = Field(default="panorama", description="HTTP target ID of the managing Panorama")
+    credential_profiles: list[Name] | None = Field(default=None, min_length=1, max_length=10)
+    management_addresses: dict[str, str] = Field(
+        default_factory=dict,
+        description="Firewall management address per serial; default Panorama's ip-address",
+    )
+    aws_drain: AwsDrain
+    aws_credentials: AwsCredentials | None = Field(
+        default=None,
+        exclude=True,
+        description="Required: temporary AWS credentials, encrypted for this job only and erased when it "
+        "finishes",
+    )
+
+    @model_validator(mode="after")
+    def coherent(self):
+        for address in self.management_addresses.values():
+            if not re.fullmatch(r"[A-Za-z0-9:._-]{1,253}", address):
+                raise ValueError("management_addresses values must be hostnames or IP addresses")
+        return self
+
+    def plan(self):
+        return [
+            "confirm_firewall_in_panorama",
+            "aws_identity_per_region",
+            "aws_discover_target_groups",
+            "check_capacity_credentials_and_ha",
+        ]
+
+
 class PanosTechSupportRequest(ScheduledRequest):
     """Generate a firewall's tech support file and download it from the firewall itself.
 

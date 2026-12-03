@@ -1372,6 +1372,52 @@ endpoints (through `HTTPS_PROXY` if set). The role needs only these permissions:
 
 Scope the second statement to the firewalls' target groups where you can.
 
+#### Checking beforehand (read-only)
+
+`POST /api/v1/panos/aws-drain/check` runs the AWS side of an `aws_drain` upgrade up
+to the point of change, then stops. Run it the day before a window to prove the
+credentials, the network path to AWS and the describe permissions. It also shows what
+the upgrade would take out of service:
+
+```json
+{
+  "serial": "007951000123456",
+  "panorama": "panorama",
+  "aws_drain": {"regions": ["us-east-1"], "drain_seconds": 300},
+  "aws_credentials": {"access_key_id": "ASIA...", "secret_access_key": "...", "session_token": "...", "expiration": "..."}
+}
+```
+
+It takes the same `serial`, `panorama`, `management_addresses`, `aws_drain` and
+`aws_credentials` as an upgrade. Upgrade-only fields such as `target_version` are
+refused. The job (kind `panos_aws_check`, priority queue) reads and checks the
+following:
+
+- that Panorama manages the firewall and it is connected;
+- the AWS identity per region;
+- the instance found;
+- every target group and target the upgrade would deregister;
+- the capacity check;
+- how long the credentials have left;
+- whether the firewall is in an HA pair.
+
+`result.aws_check` holds:
+
+- `ready`;
+- every `problems` entry, collected rather than stopping at the first;
+- `credentials` (`expires_in_seconds` against `needed_seconds`);
+- `would_deregister`, the targets per target group with their load balancers,
+  cross-zone setting and other healthy targets.
+
+`succeeded` means ready and `completed_with_warnings` means problems were found. A
+check fails outright only when it cannot finish: credentials rejected, AWS
+unreachable, a describe permission missing, or a firewall in no target group.
+
+It changes nothing on AWS, the firewall or Panorama. It also never waits for an upgrade
+of the firewall. The credentials are encrypted for the job and erased when it
+finishes, as for an upgrade. Because it never deregisters anything, it cannot prove
+the `DeregisterTargets` and `RegisterTargets` permissions (`result.aws_check.not_checked`).
+
 Preemption is restored by setting the original value locally. If HA election
 settings come from a Panorama template, this leaves a local override equal to the
 template value. Mixed-version pairs may not synchronize sessions across a

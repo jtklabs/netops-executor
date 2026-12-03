@@ -709,8 +709,11 @@ class PanosRunner(StepRunner):
             for item in items:
                 item["zone"] = item.get("zone") or zones.get(item["id"])
 
-    def aws_check_capacity(self):
-        """Fresh target health per group; refuses when draining would leave too few healthy targets."""
+    def aws_check_capacity(self, problems=None):
+        """Fresh target health per group; refuses when draining would leave too few healthy targets.
+
+        Given a problems list, every group's problems are collected there instead (a read-only check).
+        """
         drain, state = self.request.aws_drain, self.result["aws_drain"]
         current = {}
         for group in state["target_groups"]:
@@ -726,10 +729,17 @@ class PanosRunner(StepRunner):
                     )
                 self.aws_fill_zones(aws, group, mine + others)
             leaving = [t for t in mine if t["state"] not in GONE]
-            problems = capacity(leaving, others, drain.min_healthy_remaining, not group["cross_zone"])
-            if problems:
-                raise AwsError("target group " + group["name"] + ": " + problems[0])
+            found = [
+                "target group " + group["name"] + ": " + p
+                for p in capacity(leaving, others, drain.min_healthy_remaining, not group["cross_zone"])
+            ]
+            if found and problems is None:
+                raise AwsError(found[0])
+            if problems is not None:
+                problems += found
             group["healthy_others"] = sum(t["state"] == HEALTHY for t in others)
+            for item in group["targets"]:
+                item["state"] = next((t["state"] for t in mine if key(t) == key(item)), "not registered")
             current[group["arn"]] = {key(t): t["state"] for t in mine}
         return current
 

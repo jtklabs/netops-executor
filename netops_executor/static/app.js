@@ -527,6 +527,16 @@ const examples = {
     allowed_source_versions: ["10.2.9-h1"],
     f5_drain: { device: "192.0.2.51", remaining_connections: 50 },
   },
+  "panos/aws-drain/check": {
+    serial: "007951000123456",
+    panorama: "panorama",
+    aws_drain: { regions: ["us-east-1"], drain_seconds: 300 },
+    aws_credentials: {
+      access_key_id: "ASIAREPLACEWITHKEYID",
+      secret_access_key: "REPLACE_WITH_SECRET_ACCESS_KEY",
+      session_token: "REPLACE_WITH_SESSION_TOKEN",
+    },
+  },
   "panos/tech-support/jobs": {
     serial: "007951000123456",
     address: "192.0.2.60",

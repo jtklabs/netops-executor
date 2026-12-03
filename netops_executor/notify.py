@@ -56,6 +56,7 @@ KINDS = {
     "password_rotation": "Password rotation",
     "panorama_password_rotation": "Panorama password rotation",
     "panos_tech_support": "PAN-OS tech support",
+    "panos_aws_check": "PAN-OS AWS drain check",
     "ssh": "SSH job",
     "http": "HTTP job",
     "cipher_scan": "Cipher scan",

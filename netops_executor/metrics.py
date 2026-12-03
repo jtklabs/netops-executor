@@ -18,6 +18,7 @@ JOB_KINDS = (
     "password_rotation",
     "panorama_password_rotation",
     "panos_tech_support",
+    "panos_aws_check",
 )
 RESULTS = {
     "succeeded": "pass",

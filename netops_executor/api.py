@@ -30,7 +30,7 @@ from .metrics import render_metrics
 from .models import Email, JobRequest, Model, Name, Queue, RecoveryResolution, RollbackRequest
 from .notify import EmailSender, Permanent
 from .opengear_models import OpengearBatch, OpengearUpgradeRequest
-from .panos_models import PanosBatch, PanosTechSupportRequest, PanosUpgradeRequest
+from .panos_models import PanosAwsCheckRequest, PanosBatch, PanosTechSupportRequest, PanosUpgradeRequest
 from .password_devices import check_password_syntax
 from .password_models import (
     API_PLATFORMS,
@@ -66,6 +66,7 @@ class JobResponse(Model):
         "password_rotation",
         "panorama_password_rotation",
         "panos_tech_support",
+        "panos_aws_check",
     ]
     queue: Queue
     parent: str | None
@@ -1348,6 +1349,37 @@ def create_app(settings=None):
             "panos:" + request.serial,
             idempotency_key,
             kind="panos_tech_support",
+        )
+
+    @app.post(
+        "/api/v1/panos/aws-drain/check",
+        dependencies=authenticated,
+        status_code=202,
+        response_model=JobResponse,
+        tags=panos_tags,
+        summary="Check, read-only, what aws_drain would do for one firewall",
+        description="Runs the AWS side of an aws_drain upgrade up to the point of change and stops: the "
+        "AWS identity per region, the firewall's instance, every target group and target an upgrade would "
+        "deregister, the capacity check, the credentials' remaining time and whether the firewall is in an "
+        "HA pair. Nothing is deregistered, so the DeregisterTargets and RegisterTargets permissions are not "
+        "proven. Takes the same serial, panorama, management_addresses, aws_drain and aws_credentials as an "
+        "upgrade. succeeded means ready; completed_with_warnings lists problems in result.aws_check. Never "
+        "waits for an upgrade of the firewall. Poll GET /api/v1/jobs/{job_id}. Supports Idempotency-Key.",
+    )
+    def panos_aws_check(
+        request: PanosAwsCheckRequest,
+        idempotency_key: Annotated[str | None, Header(min_length=1, max_length=160)] = None,
+    ):
+        if request.panorama not in settings.http_targets:
+            raise HTTPException(422, "unknown Panorama HTTP target")
+        if request.aws_credentials is None:
+            raise HTTPException(422, "the check needs aws_credentials")
+        return submit_with_secret(
+            request.model_dump(mode="json"),  # never includes aws_credentials
+            "panos-aws-check:" + request.serial,
+            idempotency_key,
+            "panos_aws_check",
+            request.aws_credentials.secret(),
         )
 
     eos_tags = ["EOS upgrades"]
