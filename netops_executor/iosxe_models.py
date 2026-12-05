@@ -191,6 +191,11 @@ class IosxeUpgradeRequest(UpgradeRequest):
         "upgraded switch loses its configuration; overwritten each run; null skips it",
     )
     tech_support: bool = Field(default=True, description="Save show tech-support before changes.")
+    stack_auto_upgrade: bool = Field(
+        default=True,
+        description="Make sure `software auto-upgrade enable` is on before the install, so a member "
+        "that joins or comes back on another release is upgraded to the stack's; false leaves it alone",
+    )
     save_config: bool = Field(
         default=True, description="write memory when running and startup configuration differ before install"
     )
@@ -260,6 +265,7 @@ class IosxeUpgradeRequest(UpgradeRequest):
                 "boot_packages_conf_if_needed",
                 "clear_ignore_startup_config_if_set",
             ]
+            + (["enable_stack_auto_upgrade_if_off"] if self.stack_auto_upgrade else [])
             + (["copy_running_config_to_flash"] if self.flash_config_backup else [])
             + [
                 "install_add_activate_commit",

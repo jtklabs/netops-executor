@@ -41,6 +41,7 @@ DESTINATION = re.compile(r"(?i)Destination filename\s*\[[^\]\r\n]*\]\?\s*$")
 BOOT_COMMANDS = ("no boot system", "boot system flash:packages.conf", "no boot manual")
 OVERWRITE = re.compile(r"(?i)Do you want to over\s?write\?\s*\[confirm\]\s*$")
 HONOR_STARTUP = "no system ignore startupconfig switch all"
+AUTO_UPGRADE = "software auto-upgrade enable"
 SECONDS = {"year": 31536000, "week": 604800, "day": 86400, "hour": 3600, "minute": 60, "second": 1}
 
 
@@ -250,9 +251,26 @@ class Iosxe:
         return output
 
     def honor_startup_config(self):
-        result = self.ssh.execute(HONOR_STARTUP, 60, mode="config")
+        """Configuration mode first; Cisco's password recovery example enters it at the exec
+        prompt, so that is the fallback. show romvar afterwards decides whether it worked."""
+        if not self.ssh.execute(HONOR_STARTUP, 60, mode="config")["cli_error"]:
+            return "config"
+        if not self.ssh.execute(HONOR_STARTUP, 60, enable=True)["cli_error"]:
+            return "exec"
+        raise DeviceError(HONOR_STARTUP + " was rejected in configuration and exec mode")
+
+    def auto_upgrade(self):
+        """Whether stack auto-upgrade is on. show running-config all lists defaults too, so
+        this holds whatever the release's default is."""
+        output = self.text("show running-config all | include auto-upgrade", timeout=300)
+        if re.search(r"(?m)^\s*no software auto-upgrade enable\s*$", output):
+            return False
+        return bool(re.search(r"(?m)^\s*software auto-upgrade enable\s*$", output))
+
+    def enable_auto_upgrade(self):
+        result = self.ssh.execute(AUTO_UPGRADE, 60, mode="config")
         if result["cli_error"]:
-            raise DeviceError(HONOR_STARTUP + " was rejected")
+            raise DeviceError(AUTO_UPGRADE + " was rejected")
 
     def copy_file(self, source, destination):
         output, _ = self.ssh.dialogue(

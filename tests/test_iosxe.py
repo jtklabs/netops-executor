@@ -177,6 +177,8 @@ class FakeSwitch:
         self.summary_after_refusal = None
         self.ignore_startup = "0"
         self.honor_fails = False
+        self.auto_upgrade_on = True
+        self.auto_upgrade_fails = False
         self.calls = []
 
     def check(self):
@@ -273,6 +275,15 @@ class FakeSwitch:
         self.modified = True
         if not self.honor_fails:
             self.ignore_startup = "0"
+
+    def auto_upgrade(self):
+        self.check()
+        return self.auto_upgrade_on
+
+    def enable_auto_upgrade(self):
+        self.calls.append("software auto-upgrade enable")
+        self.modified = True
+        self.auto_upgrade_on = not self.auto_upgrade_fails
 
     def copy_file(self, source, destination):
         self.calls.append(f"copy {source} {destination}")
@@ -844,6 +855,87 @@ def test_a_preload_reports_ignore_startup_config_without_changing_it(settings, s
     assert job["status"] == "completed_with_warnings", job["result"]
     assert "SWITCH_IGNORE_STARTUP_CFG is set" in job["result"]["warnings"][0]
     assert switch.ignore_startup == "1" and "no system ignore startupconfig switch all" not in switch.calls
+
+
+def test_stack_auto_upgrade_is_turned_on_saved_and_confirmed_before_the_install(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.auto_upgrade_on = False
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    calls = switch.calls
+    enable = calls.index("software auto-upgrade enable")
+    assert calls[enable + 1] == "write memory"
+    # On before the flash copy, so a restore keeps it, and before the install.
+    assert (
+        enable < calls.index("copy running-config flash:backup-config.txt") < calls.index("install " + IMAGE)
+    )
+    assert job["result"]["stack_auto_upgrade"] == {"enabled": True, "changed": True}
+
+    switch = FakeSwitch()
+    job = run(settings, store, switch, image_file, device="192.0.2.46", tech_support=False)
+    assert "software auto-upgrade enable" not in switch.calls
+    assert job["result"]["stack_auto_upgrade"] == {"enabled": True}
+
+
+def test_stack_auto_upgrade_that_stays_off_stops_before_the_install(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.auto_upgrade_on = False
+    switch.auto_upgrade_fails = True
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "failed" and "auto-upgrade is still off" in job["result"]["error"]
+    assert not any(c.startswith("install") for c in switch.calls)
+
+
+def test_stack_auto_upgrade_can_be_left_alone_and_a_preload_only_reports_it(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.auto_upgrade_on = False
+    job = run(settings, store, switch, image_file, tech_support=False, stack_auto_upgrade=False)
+    assert job["status"] == "succeeded" and "software auto-upgrade enable" not in switch.calls
+    assert "stack_auto_upgrade" not in job["result"]
+    switch = FakeSwitch()
+    switch.auto_upgrade_on = False
+    job = run(settings, store, switch, image_file, device="192.0.2.47", stage_only=True)
+    assert job["status"] == "completed_with_warnings"
+    assert "Stack auto-upgrade is off" in job["result"]["warnings"][0]
+    assert "software auto-upgrade enable" not in switch.calls
+
+
+@pytest.mark.parametrize(
+    "output,enabled",
+    [
+        ("software auto-upgrade enable\n", True),
+        (" software auto-upgrade enable\n", True),
+        ("no software auto-upgrade enable\n", False),
+        ("", False),
+    ],
+)
+def test_auto_upgrade_reads_the_effective_setting(output, enabled):
+    shell = Shell({"show running-config all | include auto-upgrade": output})
+    assert Iosxe(None, None, None, None, None, ssh=shell).auto_upgrade() is enabled
+
+
+class ModalShell:
+    """Accepts the command in one mode only."""
+
+    def __init__(self, accepts):
+        self.accepts, self.sent = accepts, []
+
+    def close(self):
+        pass
+
+    def execute(self, command, timeout=120, mode="exec", enable=False):
+        self.sent.append((mode, command))
+        return {"stdout": "", "cli_error": mode != self.accepts, "exit_code": None}
+
+
+@pytest.mark.parametrize("accepts", ["config", "exec"])
+def test_ignore_startup_is_cleared_in_configuration_mode_or_else_at_the_exec_prompt(accepts):
+    shell = ModalShell(accepts)
+    assert Iosxe(None, None, None, None, None, ssh=shell).honor_startup_config() == accepts
+    assert shell.sent[0] == ("config", "no system ignore startupconfig switch all")
+    shell = ModalShell("neither")
+    with pytest.raises(DeviceError, match="rejected in configuration and exec mode"):
+        Iosxe(None, None, None, None, None, ssh=shell).honor_startup_config()
 
 
 def test_romvar_parsing():

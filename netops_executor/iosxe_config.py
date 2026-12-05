@@ -25,10 +25,12 @@ HEADER = re.compile(
 # NVRAM file that holds it. Compare certificate chains by identity, not representation.
 CERTIFICATE_REFERENCE = re.compile(r"^(\s*certificate(?:\s+(?:self-signed|ca))?\s+\S+)\s+nvram:\S+\s*$")
 CERTIFICATE_BODY = re.compile(r"^\s+(?:[0-9A-Fa-f]{2,8}(?:\s+[0-9A-Fa-f]{2,8})*|quit)\s*$")
-# Boot settings the job may change itself: the boot variable for install mode, and the
-# ignore-startup-config setting it clears so the upgraded switch loads its configuration.
+# Settings the job may change itself: the boot variable for install mode, the
+# ignore-startup-config setting it clears so the upgraded switch loads its configuration, and
+# stack auto-upgrade.
 BOOT = re.compile(
-    r"^(?:(?:no )?boot (?:system|manual)(?: |$)|boot-(?:start|end)-marker$|(?:no )?system ignore startupconfig\b)"
+    r"^(?:(?:no )?boot (?:system|manual)(?: |$)|boot-(?:start|end)-marker$"
+    r"|(?:no )?system ignore startupconfig\b|(?:no )?software auto-upgrade\b)"
 )
 BANNER = re.compile(r"^banner (\S+) (\^C|\S)(.*)$")
 NUMBERED_ACL = re.compile(r"^access-list (\d+) (.+)$")

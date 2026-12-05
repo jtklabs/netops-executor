@@ -18,7 +18,16 @@ from functools import partial
 from .config import under
 from .eos_engine import compare
 from .image_cache import cached_image
-from .iosxe import HONOR_STARTUP, InstallRefused, Iosxe, boot_ok, family, ignores_startup, release_in
+from .iosxe import (
+    AUTO_UPGRADE,
+    HONOR_STARTUP,
+    InstallRefused,
+    Iosxe,
+    boot_ok,
+    family,
+    ignores_startup,
+    release_in,
+)
 from .iosxe_config import compare as compare_configs
 from .iosxe_config import normalized
 from .iosxe_models import IosxeUpgradeRequest, release
@@ -186,6 +195,13 @@ class IosxeRunner(StepRunner):
                 "SWITCH_IGNORE_STARTUP_CFG is set: this switch would boot without its configuration. "
                 "The upgrade job clears it with " + HONOR_STARTUP + "."
             )
+        if r.stack_auto_upgrade:
+            enabled = self.ios.auto_upgrade()
+            self.result["stack_auto_upgrade"] = {"enabled": enabled}
+            if not enabled and r.stage_only:
+                self.result.setdefault("warnings", []).append(
+                    "Stack auto-upgrade is off. The upgrade job turns it on with " + AUTO_UPGRADE + "."
+                )
         running_config = self.ios.config("running-config")
         if on_target and not r.stage_only and not boot_ok(running_config):
             raise DeviceError("running the target, but boot system is not flash:packages.conf")
@@ -383,14 +399,28 @@ class IosxeRunner(StepRunner):
         if not ignores_startup(self.ios.romvar()):
             return
         self.intent("honor_startup_config", command=HONOR_STARTUP)
-        self.ios.honor_startup_config()
+        mode = self.ios.honor_startup_config()
         self.ios.save()
         if ignores_startup(self.ios.romvar()):
             raise DeviceError("SWITCH_IGNORE_STARTUP_CFG is still set after " + HONOR_STARTUP)
         if self.config_hash() != self.result["pre_validation"]["config_sha256"]:
             raise DeviceError("configuration changed beyond the startup-config setting")
         self.result["startup_config"].update(ignored=False, cleared=True)
-        self.event("ignore_startup_config_cleared")
+        self.event("ignore_startup_config_cleared", mode=mode)
+
+    def auto_upgrade(self):
+        """Turn on stack auto-upgrade, so a member on another release is upgraded to the stack's."""
+        if self.ios.auto_upgrade():
+            return
+        self.intent("enable_stack_auto_upgrade", command=AUTO_UPGRADE)
+        self.ios.enable_auto_upgrade()
+        self.ios.save()
+        if not self.ios.auto_upgrade():
+            raise DeviceError("stack auto-upgrade is still off after " + AUTO_UPGRADE)
+        if self.config_hash() != self.result["pre_validation"]["config_sha256"]:
+            raise DeviceError("configuration changed beyond the auto-upgrade setting")
+        self.result["stack_auto_upgrade"].update(enabled=True, changed=True)
+        self.event("stack_auto_upgrade_enabled")
 
     def flash_backup(self):
         """The running configuration on every member's flash, verified, for configure replace."""
@@ -659,6 +689,7 @@ class IosxeRunner(StepRunner):
                 ("boot_packages_conf", self.boot),
                 ("honor_startup_config", self.honor_startup),
             ]
+            + ([("stack_auto_upgrade", self.auto_upgrade)] if r.stack_auto_upgrade else [])
             + ([("flash_config_backup", self.flash_backup)] if r.flash_config_backup else [])
             + [
                 ("install", self.install),

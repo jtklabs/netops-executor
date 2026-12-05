@@ -1582,10 +1582,21 @@ family has its own image package.
 
 Ignore-startup-config: prevalidate reads `show romvar` (a switch that does not answer it stops). When
 `SWITCH_IGNORE_STARTUP_CFG` is set to anything but 0, the switch would reload without its
-configuration: the upgrade runs `no system ignore startupconfig switch all` in configuration mode just
-before the flash backup and install, saves, and stops unless `show romvar` then shows it cleared
-(`result.startup_config`). The install step checks it once more. A preload (`stage_only`) changes
-nothing and ends `completed_with_warnings` with the finding.
+configuration: the upgrade runs `no system ignore startupconfig switch all` in configuration mode
+(at the exec prompt if configuration mode rejects it, as in Cisco's password recovery example; the
+`ignore_startup_config_cleared` event records which) just before the flash backup and install,
+saves, and stops unless `show romvar` then shows it cleared (`result.startup_config`). The install
+step checks it once more. A preload (`stage_only`) changes nothing and ends
+`completed_with_warnings` with the finding.
+
+Stack auto-upgrade (`stack_auto_upgrade`, default true): prevalidate reads
+`show running-config all | include auto-upgrade`, which shows the effective setting whatever the
+release's default. When it is off, the upgrade runs `software auto-upgrade enable` in configuration
+mode before the flash backup (so a restore keeps it), saves, and stops unless it then reads as on
+(`result.stack_auto_upgrade`). A member that joins later, or comes back on another release, is then
+upgraded to the stack's release. A preload only reports it, as a warning; false leaves it alone.
+Both settings are treated like the boot variable: the job's own change never counts as a
+configuration difference.
 
 | `config_policy` | How the post-upgrade configuration is compared (below) |
 | `minimum_free_bytes` | Flash kept free on every member beyond the image, for package expansion; default 1,500,000,000 |
