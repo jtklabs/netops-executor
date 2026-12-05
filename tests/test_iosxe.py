@@ -665,7 +665,8 @@ def test_two_neighbors_on_one_port_restore_in_any_order_and_each_is_checked(sett
     job = run(settings, store, switch, image_file, tech_support=False)
     assert job["status"] == "needs_review"
     findings = job["validation_gates"][-1]["findings"]
-    assert findings["critical"] == ["lldp not restored: " + PHONE]
+    # One of two is 50%, below the default 90%.
+    assert findings["critical"] == ["lldp restored 50% (1 of 2), below 90%; not restored: " + PHONE]
     # A neighbor that was not there before is a difference, never a failure.
     assert {
         "category": "lldp",
@@ -683,6 +684,62 @@ def test_a_baseline_saved_with_one_neighbor_per_port_still_compares():
     gone = {"interfaces": {}, "cdp": {"Gi1/0/2|core2|Te1/1/1": "present"}, "gaps": []}
     critical, _, _ = compare_traffic(old, gone, policy)
     assert critical == ["cdp not restored: Gi1/0/1"]
+
+
+NEIGHBORS = {f"Gi1/0/{n}|edge{n}|Gi0/1": "present" for n in range(1, 21)}
+
+
+def test_one_lldp_neighbor_of_twenty_missing_is_a_warning_listed_in_the_report(settings, store, image_file):
+    from netops_executor.notify import attention
+
+    switch = FakeSwitch()
+    switch.traffic_state["lldp"] = dict(NEIGHBORS)
+    switch.after_reboot = {"lldp": {k: v for k, v in NEIGHBORS.items() if not k.startswith("Gi1/0/7|")}}
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "completed_with_warnings", job["result"]
+    report = job["result"]["validation_report"]
+    assert report["not_restored"] == [
+        {
+            "category": "lldp",
+            "objects": [{"object": "Gi1/0/7|edge7|Gi0/1", "before": "present", "after": "missing"}],
+            "truncated": 0,
+            "lost": 1,
+            "restorable": 20,
+            "restored_percent": 95.0,
+            "minimum_percent": 90,
+            "outcome": "warning",
+        }
+    ]
+    assert {c["category"] for c in report["counts"]} == {"routes", "mac", "arp", "access_sessions"}
+    assert report["config"]["equivalent"] and report["accepted"] == [] and report["not_compared"] == []
+    assert "Lldp: Gi1/0/7|edge7|Gi0/1 not restored" in attention(job)
+
+
+def test_below_the_tolerance_fails_with_the_percent_and_the_objects(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.after_reboot = {"interfaces": {**TRAFFIC["interfaces"], "Vlan10": "down/down"}}
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "needs_review"
+    critical = job["validation_gates"][-1]["findings"]["critical"]
+    assert "interfaces restored 50% (1 of 2), below 90%; not restored: Vlan10" in critical
+    (entry,) = job["result"]["validation_report"]["not_restored"]
+    assert entry["outcome"] == "critical" and entry["objects"][0]["after"] == "down/down"
+
+
+def test_a_null_tolerance_requires_every_neighbor_and_sessions_default_to_ninety_percent():
+    before = {"lldp": dict(NEIGHBORS), "gaps": []}
+    after = {"lldp": dict(list(NEIGHBORS.items())[1:]), "gaps": []}
+    tolerances = {"lldp": "min_lldp_percent"}
+    assert compare_traffic(before, after, IosxeValidationPolicy(), tolerances=tolerances)[0] == []
+    strict = IosxeValidationPolicy(min_lldp_percent=None)
+    critical, _, _ = compare_traffic(before, after, strict, tolerances=tolerances)
+    assert critical == ["lldp not restored: Gi1/0/1|edge1|Gi0/1"]
+    counts = {"access_sessions": "min_access_session_percent"}
+    sessions = {"access_sessions": 120, "gaps": []}
+    policy = IosxeValidationPolicy()
+    assert compare_traffic(sessions, {"access_sessions": 108, "gaps": []}, policy, counts=counts)[0] == []
+    critical, _, _ = compare_traffic(sessions, {"access_sessions": 100, "gaps": []}, policy, counts=counts)
+    assert critical == ["access_sessions count 100 is below 90% of 120"]
 
 
 @pytest.mark.parametrize("seconds,ok", [(14400, True), (14401, False)])

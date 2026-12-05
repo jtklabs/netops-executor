@@ -129,20 +129,20 @@ class IosxeValidationPolicy(Model):
         description="Interfaces that were up/up, CDP and LLDP neighbors, Established BGP peers, FULL OSPF neighbors and bundled port-channel members must recover; false reports them as warnings.",
     )
     min_interface_percent: float | None = Field(
-        default=None,
+        default=90,
         ge=0,
         le=100,
         description="Restore tolerance: when at least this percent of the interfaces that were up/up come back, "
-        "the rest are warnings in the validation report instead of failures. Unset requires every one.",
+        "the rest are warnings in the validation report instead of failures. null requires every one.",
     )
     min_cdp_percent: float | None = Field(
-        default=None,
+        default=90,
         ge=0,
         le=100,
         description="Restore tolerance for CDP neighbors, as for min_interface_percent",
     )
     min_lldp_percent: float | None = Field(
-        default=None,
+        default=90,
         ge=0,
         le=100,
         description="Restore tolerance for LLDP neighbors, as for min_interface_percent",
@@ -150,7 +150,12 @@ class IosxeValidationPolicy(Model):
     min_route_percent: float | None = Field(default=90, ge=0, le=100)
     min_mac_percent: float | None = Field(default=None, ge=0, le=100)
     min_arp_percent: float | None = Field(default=None, ge=0, le=100)
-    min_access_session_percent: float | None = Field(default=None, ge=0, le=100)
+    min_access_session_percent: float | None = Field(
+        default=90,
+        ge=0,
+        le=100,
+        description="802.1X/MAB sessions in show access-session must return to this percent of the baseline; null only reports them",
+    )
 
 
 class IosxeUpgradeRequest(UpgradeRequest):

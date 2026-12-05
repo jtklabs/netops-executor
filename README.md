@@ -1662,19 +1662,20 @@ validation compares the baseline: with `restore_required` (default), every inter
 was up/up, every CDP and LLDP neighbor (same device and port; a port with several
 neighbors, such as a phone with a PC behind it, has each checked on its own, in any
 order), every Established BGP peer, every FULL OSPF neighbor and every bundled port-channel member must recover; routes
-(default VRF plus each IPv4 VRF) must stay at `min_route_percent` (90); MAC, ARP and
-802.1X/MAB session counts fail only an explicit `min_mac_percent`, `min_arp_percent` or
-`min_access_session_percent`; HSRP state changes are reported as warnings. A category
+(default VRF plus each IPv4 VRF) must stay at `min_route_percent` (90) and 802.1X/MAB
+sessions at `min_access_session_percent` (90); MAC and ARP counts fail only an explicit
+`min_mac_percent` or `min_arp_percent`; HSRP state changes are reported as warnings. A category
 that cannot be read before the upgrade is a gap and is never compared. Gates, decisions
 and timeouts work as for PAN-OS (`validate_system`, `validate_traffic`,
 `validate_current`).
 
 Restore tolerances: `min_interface_percent`, `min_cdp_percent` and `min_lldp_percent`
-(unset by default, so every one must recover) let part of a category stay down. When at
-least that percent of the baseline objects come back (for example `"min_lldp_percent": 95`),
-the rest are reported as warnings and the job ends `completed_with_warnings`; below it,
-validation fails with the percent and the objects missing. BGP, OSPF and port-channel members
-stay strict.
+(default 90 each) let part of a category stay down. When at least that percent of the
+baseline objects come back, the rest are reported as warnings and the job ends
+`completed_with_warnings`; below it, validation fails with the percent and the objects
+missing. Set one to `null` to require every object, as before 0.38.0. BGP, OSPF and
+port-channel members stay strict, so a bundled uplink must come back; a single uplink that is
+not in a port-channel is only an interface.
 
 `result.validation_report` (IOS XE and 2960-X) is the end-of-job account of what did not
 match, refreshed by every sample: `not_restored` (each object with its state before and
