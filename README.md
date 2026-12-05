@@ -1517,7 +1517,7 @@ System validation requires the target release, the same model and system MAC, an
 boot-config on the target image; unsaved or changed configuration and an unexpected
 reload cause are reported as warnings. Traffic validation compares the baseline: with
 `restore_required` (default), every interface that was `connected`, every LLDP neighbor
-(same device and port), every Established BGP peer, every FULL OSPF neighbor and every
+(same device and port, each neighbor on a port checked on its own), every Established BGP peer, every FULL OSPF neighbor and every
 active port-channel member must recover; a switch that was in MLAG must return to
 `active` with the peer link up; routes must stay at `min_route_percent` (90); MAC and ARP
 counts fail only an explicit `min_mac_percent`/`min_arp_percent`. A command that cannot
@@ -1579,7 +1579,7 @@ family has its own image package.
 | `allow_bundle_conversion` | Default false: a BUNDLE-mode switch stops; true lets the install convert it to INSTALL mode |
 | `config_policy` | How the post-upgrade configuration is compared (below) |
 | `minimum_free_bytes` | Flash kept free on every member beyond the image, for package expansion; default 1,500,000,000 |
-| `upload_timeout`, `install_timeout`, `reboot_timeout`, `validation_timeout` | Defaults 5400, 3600, 2700 and 1200 seconds |
+| `upload_timeout`, `install_timeout`, `reboot_timeout`, `validation_timeout` | Defaults 5400, 3600, 2700 and 1200 seconds; maximums 14400, 7200, 14400 and 86400. `reboot_timeout` runs from the reload until every original member is back on the target, so a large stack can be given up to 4 hours. `validation_timeout` starts after settling and applies to each validation phase on its own |
 
 Steps: reserve the switch and `peers` (the same keys every job takes for those devices);
 prechecks; baseline; tech support; image copy and checksum; `write memory` if needed;
@@ -1658,8 +1658,9 @@ System validation requires every original member on the target in INSTALL mode a
 Ready, the same models and serial numbers, the target committed on every member, and
 `boot system flash:packages.conf`; then the configuration comparison runs. Traffic
 validation compares the baseline: with `restore_required` (default), every interface that
-was up/up, every CDP and LLDP neighbor (same device and port), every Established BGP
-peer, every FULL OSPF neighbor and every bundled port-channel member must recover; routes
+was up/up, every CDP and LLDP neighbor (same device and port; a port with several
+neighbors, such as a phone with a PC behind it, has each checked on its own, in any
+order), every Established BGP peer, every FULL OSPF neighbor and every bundled port-channel member must recover; routes
 (default VRF plus each IPv4 VRF) must stay at `min_route_percent` (90); MAC, ARP and
 802.1X/MAB session counts fail only an explicit `min_mac_percent`, `min_arp_percent` or
 `min_access_session_percent`; HSRP state changes are reported as warnings. A category

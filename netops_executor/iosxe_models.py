@@ -179,7 +179,12 @@ class IosxeUpgradeRequest(UpgradeRequest):
     validation_policy: IosxeValidationPolicy = Field(default_factory=IosxeValidationPolicy)
     upload_timeout: int = Field(default=5400, ge=60, le=14400)
     install_timeout: int = Field(default=3600, ge=300, le=7200)
-    reboot_timeout: int = Field(default=2700, ge=300, le=7200)
+    reboot_timeout: int = Field(
+        default=2700,
+        ge=300,
+        le=14400,
+        description="Seconds from the reload until every original member is back on the target; a large stack can need hours",
+    )
     validation_timeout: int = Field(default=1200, ge=0, le=86400)
 
     @model_validator(mode="after")

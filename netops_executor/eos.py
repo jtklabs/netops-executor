@@ -154,8 +154,11 @@ class Eos:
                 name: str(v.get("linkStatus", "")).lower()
                 for name, v in self.json("show interfaces status")["interfaceStatuses"].items()
             },
+            # One key per neighbor: a port can have several, such as a phone with a PC behind it.
             "lldp": lambda: {
-                n["port"]: str(n.get("neighborDevice", "")) + "|" + str(n.get("neighborPort", ""))
+                "|".join(
+                    (n["port"], str(n.get("neighborDevice", "")), str(n.get("neighborPort", "")))
+                ): "present"
                 for n in self.json("show lldp neighbors")["lldpNeighbors"]
             },
             "bgp_peers": lambda: {

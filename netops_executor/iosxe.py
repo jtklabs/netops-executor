@@ -124,16 +124,19 @@ def boot_ok(config):
 
 
 def neighbors(text, start, local, remote, device):
-    """Local port -> neighbor|port from `show cdp|lldp neighbors detail` blocks."""
+    """One `local port|device|remote port` key per neighbor in `show cdp|lldp neighbors detail`.
+
+    A port can have several neighbors, such as an IP phone with a PC behind it, and the
+    switch lists them in no fixed order, so each is its own key.
+    """
     found = {}
     for block in re.split(start, text)[1:]:
         port = re.search(local, block)
         name = re.search(device, block)
         peer = re.search(remote, block)
         if port:
-            found[port[1].strip()] = (
-                (name[1].strip() if name else "") + "|" + (peer[1].strip() if peer else "")
-            )
+            key = (port[1], name[1] if name else "", peer[1] if peer else "")
+            found["|".join(part.strip() for part in key)] = "present"
     return found
 
 

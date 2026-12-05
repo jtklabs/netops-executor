@@ -9,11 +9,17 @@ from fastapi.testclient import TestClient
 
 from netops_executor.api import create_app
 from netops_executor.config import Device
+from netops_executor.eos_engine import compare as compare_traffic
 from netops_executor.execution_models import ValidationDecision
 from netops_executor.iosxe import Iosxe, boot_ok, install_summary, listing, members, stack, uptime_seconds
 from netops_executor.iosxe_config import compare, normalized
 from netops_executor.iosxe_engine import IosxeRunner, masked
-from netops_executor.iosxe_models import IosxeBatch, IosxeConfigPolicy, IosxeUpgradeRequest
+from netops_executor.iosxe_models import (
+    IosxeBatch,
+    IosxeConfigPolicy,
+    IosxeUpgradeRequest,
+    IosxeValidationPolicy,
+)
 from netops_executor.network_ssh import NetworkSSH
 from netops_executor.ssh import DeviceError
 
@@ -122,7 +128,7 @@ end
 """
 TRAFFIC = {
     "interfaces": {"GigabitEthernet1/0/1": "up/up", "Vlan10": "up/up", "GigabitEthernet1/0/2": "down/down"},
-    "cdp": {"Gi1/0/1": "core1|Te1/1/1"},
+    "cdp": {"Gi1/0/1|core1|Te1/1/1": "present"},
     "lldp": {},
     "port_channels": {"Po1|Gi1/0/1": "bundled", "Po1|Gi2/0/1": "bundled"},
     "bgp_peers": {},
@@ -506,6 +512,77 @@ def test_unrestored_port_channel_member_fails_traffic_validation(settings, store
     ]
 
 
+PHONE = "Gi1/0/10|SEP001122334455|0011.2233.4455:P1"
+LAPTOP = "Gi1/0/10|laptop-42|aabb.ccdd.eeff"
+
+
+def lldp_block(local, port, name):
+    return (
+        "------------------------------------------------\n"
+        f"Local Intf: {local}\nChassis id: {port.split(':')[0]}\nPort id: {port}\n"
+        f"System Name: {name}\n\n"
+    )
+
+
+def test_every_neighbor_on_a_port_is_kept_in_any_order():
+    phone = lldp_block("Gi1/0/10", "0011.2233.4455:P1", "SEP001122334455")
+    laptop = lldp_block("Gi1/0/10", "aabb.ccdd.eeff", "laptop-42")
+    shell = Shell({"show lldp neighbors detail": phone + laptop + "\nTotal entries displayed: 2\n"})
+    ios = Iosxe(None, None, None, None, None, ssh=shell)
+    before = ios.traffic()["lldp"]
+    assert before == {PHONE: "present", LAPTOP: "present"}
+    shell.outputs["show lldp neighbors detail"] = laptop + phone
+    assert ios.traffic()["lldp"] == before
+
+
+def test_two_neighbors_on_one_port_restore_in_any_order_and_each_is_checked(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.traffic_state["lldp"] = {PHONE: "present", LAPTOP: "present"}
+    # The switch lists them the other way round after the reload: still restored.
+    switch.after_reboot = {"lldp": {LAPTOP: "present", PHONE: "present"}}
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    assert not job["result"]["validation_differences"]
+
+    # The phone does not come back while the laptop does: the phone is reported, not hidden.
+    switch = FakeSwitch()
+    switch.traffic_state["lldp"] = {PHONE: "present", LAPTOP: "present"}
+    switch.after_reboot = {
+        "lldp": {LAPTOP: "present", "Gi1/0/11|SEP0099887766AA|0099.8877.66aa:P1": "present"}
+    }
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "needs_review"
+    findings = job["validation_gates"][-1]["findings"]
+    assert findings["critical"] == ["lldp not restored: " + PHONE]
+    # A neighbor that was not there before is a difference, never a failure.
+    assert {
+        "category": "lldp",
+        "change": "state changed",
+        "objects": ["Gi1/0/11|SEP0099887766AA|0099.8877.66aa:P1"],
+    } in findings["differences"]
+
+
+def test_a_baseline_saved_with_one_neighbor_per_port_still_compares():
+    # A job waiting on a gate across an executor upgrade holds the old baseline format.
+    old = {"interfaces": {}, "cdp": {"Gi1/0/1": "core1|Te1/1/1"}, "gaps": []}
+    policy = IosxeValidationPolicy()
+    same = {"interfaces": {}, "cdp": {"Gi1/0/1|core1|Te1/1/1": "present"}, "gaps": []}
+    assert compare_traffic(old, same, policy) == ([], [], {})
+    gone = {"interfaces": {}, "cdp": {"Gi1/0/2|core2|Te1/1/1": "present"}, "gaps": []}
+    critical, _, _ = compare_traffic(old, gone, policy)
+    assert critical == ["cdp not restored: Gi1/0/1"]
+
+
+@pytest.mark.parametrize("seconds,ok", [(14400, True), (14401, False)])
+def test_reboot_timeout_allows_four_hours_for_large_stacks(seconds, ok, image_file):
+    request = dict(device="sw1", target_version=TARGET, allowed_source_versions=["17.9.5"], image=image_file)
+    if ok:
+        assert IosxeUpgradeRequest(**request, reboot_timeout=seconds).reboot_timeout == seconds
+    else:
+        with pytest.raises(ValueError):
+            IosxeUpgradeRequest(**request, reboot_timeout=seconds)
+
+
 def test_config_comparison_rules():
     assert compare(BEFORE, AFTER)["equivalent"]
     strict = compare(BEFORE, AFTER, IosxeConfigPolicy(builtin_rules=False))
@@ -643,8 +720,8 @@ System Serial Number               : FOC2222B2BB
     ios.save()
     traffic = ios.traffic()
     assert traffic["interfaces"] == {"Vlan10": "up/up", "GigabitEthernet1/0/2": "administratively down/down"}
-    assert traffic["cdp"] == {"GigabitEthernet1/0/1": "core1.example.com|TenGigabitEthernet1/1/1"}
-    assert traffic["lldp"] == {"Gi1/0/3": "ap1|Gi0/1"}
+    assert traffic["cdp"] == {"GigabitEthernet1/0/1|core1.example.com|TenGigabitEthernet1/1/1": "present"}
+    assert traffic["lldp"] == {"Gi1/0/3|ap1|Gi0/1": "present"}
     assert traffic["port_channels"] == {
         "Po1|Gi1/0/1": "bundled",
         "Po1|Gi2/0/1": "bundled",

@@ -25,6 +25,23 @@ RESTORED = {
     "ospf_neighbors": {"full"},
     "port_channels": {"active"},
 }
+# Keyed `local port|device|remote port`, one key per neighbor: a port can have several.
+NEIGHBORS = ("cdp", "lldp")
+
+
+def neighbors_as_saved(before, after):
+    """Compare with a baseline saved before 0.35.1, which kept one neighbor per local port.
+
+    Such a baseline is keyed by port alone; the current snapshot is folded the same way so a
+    job that was already waiting on a gate keeps comparing like with like.
+    """
+    if not before or any("|" in key for key in before):
+        return after
+    folded = {}
+    for key, value in after.items():
+        port, separator, neighbor = key.partition("|")
+        folded[port] = neighbor if separator else value
+    return folded
 
 
 def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informational=()):
@@ -43,6 +60,8 @@ def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informa
             critical.append(category + " could not be collected after the upgrade")
             continue
         before, after = baseline[category], current[category]
+        if category in NEIGHBORS:
+            after = neighbors_as_saved(before, after)
         if category in counts:
             minimum = getattr(policy, counts[category])
             percent = 100 * after / before if before else 100
@@ -60,7 +79,8 @@ def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informa
         def lost_object(key, value):
             if up:
                 return value in up and after.get(key) not in up
-            # An LLDP neighbor is restored when the same device and port appear on that port again.
+            # A CDP or LLDP neighbor is restored when the same device and port appear on that
+            # local port again, whatever else that port now sees.
             return after.get(key) != value
 
         lost = sorted(k for k, v in before.items() if lost_object(k, v))

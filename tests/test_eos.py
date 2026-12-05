@@ -19,7 +19,7 @@ SHA512 = hashlib.sha512(CONTENT).hexdigest()
 
 TRAFFIC = {
     "interfaces": {"Ethernet1": "connected", "Ethernet2": "connected", "Ethernet3": "notconnect"},
-    "lldp": {"Ethernet1": "spine1|Ethernet7", "Ethernet2": "spine2|Ethernet7"},
+    "lldp": {"Ethernet1|spine1|Ethernet7": "present", "Ethernet2|spine2|Ethernet7": "present"},
     "bgp_peers": {"default|10.0.0.1": "established", "default|10.0.0.3": "established"},
     "ospf_neighbors": {},
     "port_channels": {"Port-Channel10|Ethernet49/1": "active", "Port-Channel10|Ethernet50/1": "active"},
@@ -279,9 +279,9 @@ def test_target_running_with_wrong_boot_config_is_refused(settings, store, image
 
 def test_compare_lldp_counts_and_warning_mode():
     current = copy.deepcopy(TRAFFIC)
-    current.update(lldp={"Ethernet1": "spine1|Ethernet7"}, routes=100, mac=100)
+    current.update(lldp={"Ethernet1|spine1|Ethernet7": "present"}, routes=100, mac=100)
     critical, findings, metrics = compare(TRAFFIC, current, EosValidationPolicy(min_mac_percent=50))
-    assert "lldp not restored: Ethernet2" in critical
+    assert "lldp not restored: Ethernet2|spine2|Ethernet7" in critical
     assert any("mac count 100" in c for c in critical) and metrics["routes_percent"] == 83.3
     critical, findings, _ = compare(
         TRAFFIC, current, EosValidationPolicy(restore_required=False, min_route_percent=None)
@@ -328,7 +328,14 @@ def test_client_parses_eos_json_and_text():
             },
             "show lldp neighbors | json": {
                 "lldpNeighbors": [
-                    {"port": "Ethernet1", "neighborDevice": "spine1", "neighborPort": "Ethernet7", "ttl": 120}
+                    {
+                        "port": "Ethernet1",
+                        "neighborDevice": "spine1",
+                        "neighborPort": "Ethernet7",
+                        "ttl": 120,
+                    },
+                    {"port": "Ethernet9", "neighborDevice": "phone9", "neighborPort": "1", "ttl": 120},
+                    {"port": "Ethernet9", "neighborDevice": "host9", "neighborPort": "eth0", "ttl": 120},
                 ]
             },
             "show ip bgp summary vrf all | json": {
@@ -385,6 +392,12 @@ def test_client_parses_eos_json_and_text():
         "Port-Channel10|Ethernet50/1": "inactive",
     }
     assert traffic["ospf_neighbors"] == {"default|1|1.1.1.1|Ethernet2": "full"}
+    # Both neighbors on Ethernet9 are kept, each its own key.
+    assert traffic["lldp"] == {
+        "Ethernet1|spine1|Ethernet7": "present",
+        "Ethernet9|phone9|1": "present",
+        "Ethernet9|host9|eth0": "present",
+    }
     assert traffic["routes"] == 28 and traffic["mac"] == 2 and traffic["gaps"] == ["arp"]
     assert (
         image_name("flash:EOS.swi") == "EOS.swi"
