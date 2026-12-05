@@ -179,14 +179,26 @@ class IosxeRunner(StepRunner):
         self.capture_baseline(running_config, boot_ok=boot_ok(running_config))
         self.event("pre_validation_completed", upgrade_needed=not on_target)
 
-    def capture_baseline(self, running_config, **extra):
-        """Save the running configuration privately; validation compares the new release with it."""
-        if self.request.stage_only:
-            self.result["pre_validation"] = {}
-            return
+    def save_running(self, running_config):
         path = self.directory() / (self.job["id"] + "-" + self.device.id + "-running-config.txt")
         self.write_private(path, running_config.encode())
         self.artifact(self.device.id, "config", path, self.backup_format)
+        return path
+
+    def stage_backups(self):
+        """Whether a preload also saves the running configuration and tech support (stage_backups)."""
+        return self.request.stage_backups
+
+    def capture_baseline(self, running_config, **extra):
+        """Save the running configuration privately; validation compares the new release with it."""
+        r = self.request
+        if r.stage_only:
+            # A preload validates nothing; stage_backups keeps a copy for review ahead of the window.
+            if self.stage_backups() and r.config_backup:
+                self.save_running(running_config)
+            self.result["pre_validation"] = {}
+            return
+        path = self.save_running(running_config)
         self.result["pre_validation"] = {
             "traffic": self.ios.traffic(),
             "config_sha256": hashlib.sha256(normalized(running_config, boot=True).encode()).hexdigest(),
@@ -548,12 +560,15 @@ class IosxeRunner(StepRunner):
 
     def planned_steps(self):
         r = self.request
+        backup = (
+            [("backup", self.backup)] if r.tech_support and (self.stage_backups() or not r.stage_only) else []
+        )
         if not self.result["upgrade_needed"]:
             if r.stage_only:
-                return []
+                return backup
             self.result["already_on_target"] = True
             return [("validate_current", lambda: self.validate("validate_current", self.traffic_sample))]
-        steps = [("backup", self.backup)] if r.tech_support and not r.stage_only else []
+        steps = list(backup)
         steps.append(("stage", self.stage))
         if r.stage_only:
             return steps

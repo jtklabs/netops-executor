@@ -458,6 +458,63 @@ def test_preload_copies_and_verifies_only(settings, store, image_file):
     assert job["result"]["preloaded"] and "artifacts" not in job["result"]
 
 
+def test_preload_with_stage_backups_saves_config_and_tech_support_before_the_copy(
+    settings, store, image_file
+):
+    switch = FakeSwitch()
+    job = run(settings, store, switch, image_file, stage_only=True, stage_backups=True)
+    assert job["status"] == "succeeded", job["result"]
+    result = job["result"]
+    assert result["preloaded"] and switch.calls == ["upload " + IMAGE, "verify sha512 " + IMAGE]
+    assert sorted(a["kind"] for a in result["artifacts"]) == ["config", "tech_support"]
+    for item in result["artifacts"]:
+        path = settings.backup_root / item["path"]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600 and item["path"].startswith("iosxe/")
+    config = next(a for a in result["artifacts"] if a["kind"] == "config")
+    assert (settings.backup_root / config["path"]).read_text() == BEFORE
+    # GET /backup answers with the saved configuration, as it does for an upgrade.
+    assert result["backup"]["name"] == config["name"] and result["backup"]["format"] == "iosxe-running-config"
+    # Saved before the image copy, and no validation baseline: the upgrade takes its own.
+    steps = [e["step"] for e in store.events(job["id"], 0, 1000)]
+    assert steps.index("tech_support_backup_completed") < steps.index("software_upload_started")
+    assert steps.index("config_backup_completed") < steps.index("software_upload_started")
+    assert result["pre_validation"] == {}
+    assert "backup" in IosxeUpgradeRequest.model_validate(job["request"]).device_steps()
+
+
+@pytest.mark.parametrize(
+    "options,kinds",
+    [
+        ({"tech_support": False}, ["config"]),
+        ({"config_backup": False}, ["tech_support"]),
+        ({"config_backup": False, "tech_support": False}, None),
+    ],
+)
+def test_stage_backups_follow_config_backup_and_tech_support(settings, store, image_file, options, kinds):
+    job = run(settings, store, FakeSwitch(), image_file, stage_only=True, stage_backups=True, **options)
+    assert job["status"] == "succeeded", job["result"]
+    assert sorted(a["kind"] for a in job["result"].get("artifacts", [])) == (kinds or [])
+
+
+def test_stage_backups_are_saved_even_when_the_image_is_already_running(settings, store, image_file):
+    switch = FakeSwitch(version=TARGET)
+    job = run(settings, store, switch, image_file, stage_only=True, stage_backups=True)
+    assert job["status"] == "succeeded", job["result"]
+    assert switch.calls == [] and not job["result"]["upgrade_needed"]
+    assert sorted(a["kind"] for a in job["result"]["artifacts"]) == ["config", "tech_support"]
+
+
+def test_stage_backups_need_stage_only(image_file):
+    with pytest.raises(ValueError, match="stage_backups applies only with stage_only"):
+        IosxeUpgradeRequest(
+            device="sw1",
+            target_version=TARGET,
+            allowed_source_versions=["17.9.5"],
+            image=image_file,
+            stage_backups=True,
+        )
+
+
 def test_device_copy_failure_removes_partial_file_and_pushes_over_scp(settings, store, image_file):
     switch = FakeSwitch()
     switch.copy_fails = True

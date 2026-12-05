@@ -1571,7 +1571,8 @@ family has its own image package.
 | `allowed_source_versions` | Required running-release allowlist; a stack already on the target in INSTALL mode only validates |
 | `approved_models` | Optional exact `show version` model allowlist (3650/3850 `show version` omits the -L/-S/-E license suffix) |
 | `peers` | Inventory IDs or IPs reserved for the whole job, so HSRP partners or redundant uplink switches never reload at the same time |
-| `stage_only` | Preload: copy and verify the image only (with `clean_old_images` when needed); no backups, saves, boot changes or install |
+| `stage_only` | Preload: copy and verify the image only (with `clean_old_images` when needed); no backups (unless `stage_backups`), saves, boot changes or install |
+| `stage_backups` | Default false; only with `stage_only`. Also saves the running configuration (`config_backup`) and `show tech-support` (`tech_support`) under `NETOPS_BACKUP_ROOT` before the copy, as job artifacts, so they can be reviewed ahead of the window; `GET /api/v1/jobs/{id}/backup` returns the configuration. Saved even when the switch already runs the target. The upgrade still takes its own baseline when it starts |
 | `tech_support` | Default true: save `show tech-support` under `NETOPS_BACKUP_ROOT` (`iosxe/<device>`). The running configuration is always saved there, because validation compares with it |
 | `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade, and again right before the install command: the installer checks the switch's own "configuration modified" flag, which any configuration session sets even when nothing changed, and newer releases refuse to start while it is set. False stops instead when they differ |
 | `save_after_validation` | Default true: `write memory` after validation, so startup-config uses the new release's syntax. Skipped when configuration lines were removed |

@@ -150,7 +150,12 @@ class IosxeUpgradeRequest(UpgradeRequest):
     )
     stage_only: bool = Field(
         default=False,
-        description="Preload: copy and verify the image ahead of the window; no backups, boot changes or install.",
+        description="Preload: copy and verify the image ahead of the window; no backups (unless stage_backups), boot changes or install.",
+    )
+    stage_backups: bool = Field(
+        default=False,
+        description="With stage_only: also save the running configuration (config_backup) and show tech-support "
+        "(tech_support) before the copy, for review ahead of the window. The upgrade still takes its own baseline.",
     )
     config_backup: bool = True
     tech_support: bool = Field(default=True, description="Save show tech-support before changes.")
@@ -195,6 +200,10 @@ class IosxeUpgradeRequest(UpgradeRequest):
                 raise ValueError("backup_directory must be a relative directory under BACKUP_ROOT")
         if self.device in self.peers:
             raise ValueError("peers must be other devices")
+        if self.stage_backups and not self.stage_only:
+            raise ValueError(
+                "stage_backups applies only with stage_only; an upgrade always saves its backups"
+            )
         found = re.search(r"\.(\d+\.\d+\.\d+[a-z]?)\.", self.image.name)
         if not found or release(found[1]) != release(self.target_version):
             raise ValueError("image filename release must match target_version")
@@ -208,7 +217,8 @@ class IosxeUpgradeRequest(UpgradeRequest):
             "flash_image_copy_and_verify",
         ]
         if self.stage_only:
-            return steps
+            backups = self.stage_backups and (self.config_backup or self.tech_support)
+            return steps[:2] + (["backup"] if backups else []) + steps[2:]
         return (
             steps[:2]
             + (["backup"] if self.config_backup or self.tech_support else [])
