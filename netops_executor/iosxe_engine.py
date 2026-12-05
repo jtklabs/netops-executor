@@ -37,6 +37,12 @@ RESTORED = {
     "ospf_neighbors": {"full"},
     "port_channels": {"bundled"},
 }
+# Restored categories that may come back partly, above a policy percent.
+TOLERANCES = {
+    "interfaces": "min_interface_percent",
+    "cdp": "min_cdp_percent",
+    "lldp": "min_lldp_percent",
+}
 IMAGES = {
     "C3650": r"cat3k_caa-universalk9(?:ldpe)?\.",
     "C3850": r"cat3k_caa-universalk9(?:ldpe)?\.",
@@ -507,6 +513,7 @@ class IosxeRunner(StepRunner):
         if not boot_ok(self.config_sample(critical, findings)):
             critical.append("boot system is not flash:packages.conf")
         self.result["post_system"] = {"version": info["version"], "members": info["members"]}
+        self.summarize_validation()
         return critical, findings
 
     def record_config(self, result, running):
@@ -533,7 +540,7 @@ class IosxeRunner(StepRunner):
         self.write_private(post, running.encode())
 
     def traffic_sample(self):
-        current = self.ios.traffic()
+        current, report = self.ios.traffic(), {}
         failures, findings, metrics = compare(
             self.result["pre_validation"]["traffic"],
             current,
@@ -541,9 +548,36 @@ class IosxeRunner(StepRunner):
             restored=RESTORED,
             counts=COUNTS,
             informational=("hsrp",),
+            tolerances=TOLERANCES,
+            report=report,
         )
-        self.result["post_validation"] = {"traffic": current, "metrics": metrics}
+        self.result["post_validation"] = {"traffic": current, "metrics": metrics, "report": report}
+        self.summarize_validation()
         return failures, findings
+
+    def summarize_validation(self):
+        """What did not match or restore, from the latest samples and the gates accepted."""
+        traffic = self.result.get("post_validation", {}).get("report", {})
+        config = self.result.get("config_comparison")
+        self.result["validation_report"] = {
+            "not_restored": traffic.get("not_restored", []),
+            "changed": traffic.get("changed", []),
+            "counts": traffic.get("counts", []),
+            "not_compared": traffic.get("not_compared", []),
+            "config": config
+            and {
+                "equivalent": config["equivalent"],
+                "removed_count": config["removed_count"],
+                "added_count": config["added_count"],
+                "removed": config["removed"],
+                "added": config["added"],
+                "full_differences": None if config["equivalent"] else "config_differences artifact",
+            },
+            "accepted": [
+                {k: d.get(k) for k in ("phase", "operator", "reason")}
+                for d in self.result.get("manual_validations") or []
+            ],
+        }
 
     def save_after(self):
         comparison = self.result.get("config_comparison", {})
@@ -600,6 +634,9 @@ class IosxeRunner(StepRunner):
         progress.update(steps_completed=done, percent=round(100 * done / progress["steps_total"]))
         for key, action in steps:
             self.step(key, action)
+        if "validation_report" in self.result:
+            # Add the gates accepted since the last sample.
+            self.summarize_validation()
         if r.stage_only:
             self.result["preloaded"] = True
             return

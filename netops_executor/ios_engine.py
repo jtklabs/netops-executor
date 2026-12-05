@@ -168,6 +168,7 @@ class IosRunner(IosxeRunner):
             "members": info["members"],
             "image": info["image"],
         }
+        self.summarize_validation()
         return critical, findings
 
     def stage_backups(self):

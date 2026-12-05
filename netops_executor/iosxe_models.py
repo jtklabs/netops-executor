@@ -128,6 +128,25 @@ class IosxeValidationPolicy(Model):
         default=True,
         description="Interfaces that were up/up, CDP and LLDP neighbors, Established BGP peers, FULL OSPF neighbors and bundled port-channel members must recover; false reports them as warnings.",
     )
+    min_interface_percent: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="Restore tolerance: when at least this percent of the interfaces that were up/up come back, "
+        "the rest are warnings in the validation report instead of failures. Unset requires every one.",
+    )
+    min_cdp_percent: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="Restore tolerance for CDP neighbors, as for min_interface_percent",
+    )
+    min_lldp_percent: float | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="Restore tolerance for LLDP neighbors, as for min_interface_percent",
+    )
     min_route_percent: float | None = Field(default=90, ge=0, le=100)
     min_mac_percent: float | None = Field(default=None, ge=0, le=100)
     min_arp_percent: float | None = Field(default=None, ge=0, le=100)

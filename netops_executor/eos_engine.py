@@ -44,20 +44,42 @@ def neighbors_as_saved(before, after):
     return folded
 
 
-def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informational=()):
+def compare(
+    baseline,
+    current,
+    policy,
+    restored=RESTORED,
+    counts=COUNTS,
+    informational=(),
+    tolerances=None,
+    report=None,
+):
     """Critical failures, reportable differences and metrics for two traffic snapshots.
 
     Count categories must stay at their policy minimum, restored categories must bring back
     every object that carried traffic, informational ones only report changes, and every
     other category is compared object by object.
+
+    tolerances maps a restored category to a policy field holding the percent of its objects
+    that must come back; above it the rest are warnings. report, when given, is filled with
+    what did not restore, what changed, the counts and the categories not compared.
     """
     critical, findings, metrics = [], [], {}
+    tolerances = tolerances or {}
+    report = {} if report is None else report
+    report.update(not_restored=[], changed=[], counts=[], not_compared=[])
     skipped = set(baseline.get("gaps", []))
     for category in [c for c in baseline if c != "gaps"]:
         if category in skipped:
+            report["not_compared"].append(
+                {"category": category, "reason": "not collected before the upgrade"}
+            )
             continue
         if category in current.get("gaps", []):
             critical.append(category + " could not be collected after the upgrade")
+            report["not_compared"].append(
+                {"category": category, "reason": "could not be collected after the upgrade"}
+            )
             continue
         before, after = baseline[category], current[category]
         if category in NEIGHBORS:
@@ -66,6 +88,16 @@ def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informa
             minimum = getattr(policy, counts[category])
             percent = 100 * after / before if before else 100
             metrics[category + "_percent"] = round(percent, 1)
+            report["counts"].append(
+                {
+                    "category": category,
+                    "before": before,
+                    "after": after,
+                    "percent": round(percent, 1),
+                    "minimum": minimum,
+                    "passed": minimum is None or percent >= minimum,
+                }
+            )
             if minimum is not None and percent < minimum:
                 critical.append(f"{category} count {after} is below {minimum}% of {before}")
             continue
@@ -73,6 +105,7 @@ def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informa
             changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
             if changed:
                 findings.append({"category": category, "change": "state changed", "objects": changed[:100]})
+                report["changed"].append(states(category, changed, before, after))
             continue
         up = restored.get(category)
 
@@ -88,13 +121,45 @@ def compare(baseline, current, policy, restored=RESTORED, counts=COUNTS, informa
             k for k in set(before) | set(after) if before.get(k) != after.get(k) and k not in lost
         )
         if lost:
-            if policy.restore_required:
-                critical.append(category + " not restored: " + ", ".join(lost[:20]))
+            restorable = sum(1 for v in before.values() if not up or v in up)
+            percent = round(100 * (restorable - len(lost)) / restorable, 1)
+            minimum = getattr(policy, tolerances.get(category, ""), None)
+            tolerated = minimum is not None and percent >= minimum
+            if policy.restore_required and not tolerated:
+                critical.append(
+                    category + " not restored: " + ", ".join(lost[:20])
+                    if minimum is None
+                    else f"{category} restored {percent:g}% ({restorable - len(lost)} of {restorable}), "
+                    f"below {minimum:g}%; not restored: " + ", ".join(lost[:20])
+                )
             else:
                 findings.append({"category": category, "change": "not restored", "objects": lost[:100]})
+            report["not_restored"].append(
+                {
+                    **states(category, lost, before, after),
+                    "lost": len(lost),
+                    "restorable": restorable,
+                    "restored_percent": percent,
+                    "minimum_percent": minimum,
+                    "outcome": "warning" if not policy.restore_required or tolerated else "critical",
+                }
+            )
         if changed:
             findings.append({"category": category, "change": "state changed", "objects": changed[:100]})
+            report["changed"].append(states(category, changed, before, after))
     return critical, findings, metrics
+
+
+def states(category, keys, before, after, limit=200):
+    """Each object with its state before and after; a missing object reads `missing`."""
+    return {
+        "category": category,
+        "objects": [
+            {"object": k, "before": before.get(k, "missing"), "after": after.get(k, "missing")}
+            for k in keys[:limit]
+        ],
+        "truncated": max(0, len(keys) - limit),
+    }
 
 
 def mlag_problems(mlag):

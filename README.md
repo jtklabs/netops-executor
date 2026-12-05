@@ -1669,6 +1669,22 @@ that cannot be read before the upgrade is a gap and is never compared. Gates, de
 and timeouts work as for PAN-OS (`validate_system`, `validate_traffic`,
 `validate_current`).
 
+Restore tolerances: `min_interface_percent`, `min_cdp_percent` and `min_lldp_percent`
+(unset by default, so every one must recover) let part of a category stay down. When at
+least that percent of the baseline objects come back (for example `"min_lldp_percent": 95`),
+the rest are reported as warnings and the job ends `completed_with_warnings`; below it,
+validation fails with the percent and the objects missing. BGP, OSPF and port-channel members
+stay strict.
+
+`result.validation_report` (IOS XE and 2960-X) is the end-of-job account of what did not
+match, refreshed by every sample: `not_restored` (each object with its state before and
+after, how many of how many came back, the percent and minimum, and whether it was a
+warning or critical), `changed` (other state changes, before and after), `counts` (routes,
+MAC, ARP and sessions against their minimums), `not_compared` (gaps), `config` (masked
+removed and added lines; full text in the `config_differences` artifact) and `accepted`
+(validation gates an operator accepted, with the reason). Email and webhook notifications
+list the objects behind each warning.
+
 Failures before the install end `failed` with nothing changed beyond a removed inactive
 package set, a copied image, a saved configuration and, on an INSTALL-mode switch, a
 corrected boot variable. Once the install is sent, a failure ends `recovery_required`

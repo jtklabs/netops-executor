@@ -261,7 +261,8 @@ def attention(job):
         if isinstance(difference, dict) and difference.get("category") not in LTM_CATEGORIES:
             items.append(
                 f"{humanize(difference.get('category', 'difference'))}: "
-                f"{difference.get('object', '')} {difference.get('change', 'changed')}".strip()
+                f"{difference.get('object') or ', '.join(map(str, (difference.get('objects') or [])[:20]))} "
+                f"{difference.get('change', 'changed')}".strip()
             )
     for warning in result.get("warnings") or []:
         items.append(str(warning))
