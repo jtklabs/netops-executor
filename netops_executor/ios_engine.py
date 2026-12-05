@@ -170,6 +170,10 @@ class IosRunner(IosxeRunner):
         }
         return critical, findings
 
+    def stage_backups(self):
+        # stage_backups is an IOS XE option; a 2960-X preload saves nothing.
+        return False
+
     def planned_steps(self):
         r = self.request
         if not self.result["upgrade_needed"]:
