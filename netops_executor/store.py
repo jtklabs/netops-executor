@@ -393,6 +393,14 @@ class Store:
             }
             control = db.execute("SELECT * FROM controls WHERE job=?", (job_id,)).fetchone()
             item["control"] = dict(control) if control else {}
+            member = db.execute(
+                "SELECT m.batch,m.wave,json_extract(b.request,'$.name') AS name FROM batch_members m "
+                "JOIN batches b ON b.id=m.batch WHERE m.job=?",
+                (job_id,),
+            ).fetchone()
+            item["batch"] = (
+                {"id": member["batch"], "name": member["name"], "wave": member["wave"]} if member else None
+            )
             item["validation_gates"] = [
                 {
                     **dict(r),
@@ -403,14 +411,23 @@ class Store:
             ]
             return item
 
-    def list(self, limit=100, offset=0, search=None, statuses=None, devices=(), exact=False):
+    def list(
+        self, limit=100, offset=0, search=None, statuses=None, devices=(), exact=False, kinds=None, batch=None
+    ):
         """Newest first. `search` matches part of the device, kind or job ID (any case); `devices`
         are exact device names that also match (an IP's inventory IDs, for example). With `exact`,
-        only `devices` match: an IP search must not find 10.0.0.10 for 10.0.0.1."""
+        only `devices` match: an IP search must not find 10.0.0.10 for 10.0.0.1. `kinds` keeps only
+        those job kinds and `batch` only that batch's jobs."""
         clauses, params = [], []
         if statuses:
             clauses.append("status IN (" + ",".join("?" * len(statuses)) + ")")
             params += list(statuses)
+        if kinds:
+            clauses.append("kind IN (" + ",".join("?" * len(kinds)) + ")")
+            params += list(kinds)
+        if batch:
+            clauses.append("id IN (SELECT job FROM batch_members WHERE batch=?)")
+            params.append(batch)
         if exact:
             clauses.append("device IN (" + ",".join("?" * len(devices)) + ")")
             params += list(devices)
@@ -462,6 +479,10 @@ class Store:
                 for r in db.execute("SELECT job,phase FROM gates WHERE decision IS NULL ORDER BY revision")
             }
             members = {r["job"]: dict(r) for r in db.execute("SELECT job,batch,wave FROM batch_members")}
+            batch_names = {
+                r["id"]: r["name"]
+                for r in db.execute("SELECT id,json_extract(request,'$.name') AS name FROM batches")
+            }
             batch_states = {}
             for member in members.values():
                 key = (member["batch"], member["wave"])
@@ -504,6 +525,15 @@ class Store:
                 "step": progress.get("step"),
                 "percent": progress.get("percent"),
                 "error": result.get("error"),
+                "batch": (
+                    {
+                        "id": members[row["id"]]["batch"],
+                        "name": batch_names.get(members[row["id"]]["batch"]),
+                        "wave": members[row["id"]]["wave"],
+                    }
+                    if row["id"] in members
+                    else None
+                ),
             }
 
         def describe(row):
@@ -1224,6 +1254,7 @@ class Store:
             "device_count": len(jobs),
             "jobs": jobs,
             "status_url": "/api/v1/upgrade-batches/" + batch,
+            "created": row["created"],
         }
 
     def batch_action(self, batch, action, operator=None, reason=None):
@@ -1646,7 +1677,8 @@ class Store:
                     r"""SELECT time,step,data FROM events WHERE job=? AND (step LIKE '%\_started' ESCAPE '\'
                     OR step LIKE '%\_completed' ESCAPE '\' OR step LIKE '%\_requested' ESCAPE '\'
                     OR step IN ('completed','failed','cancel_acknowledged','manual_validation_applied',
-                    'suspending_after_failed_validation','operator_resolution','start_window_expired'))
+                    'suspending_after_failed_validation','operator_resolution','start_window_expired',
+                    'operator_action','validation_gate_accepted'))
                     ORDER BY seq LIMIT ?""",
                     (job, limit),
                 )

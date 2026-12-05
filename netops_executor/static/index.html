@@ -8,354 +8,154 @@
     <script src="static/app.js" defer></script>
   </head>
   <body>
-    <header>
-      <div>
-        <span class="eyebrow">NETWORK OPERATIONS</span>
-        <h1>NetOps Executor <span id="version" class="version"></span></h1>
-        <p>F5, PAN-OS, Arista EOS, Cisco IOS XE, 2960-X and FortiGate upgrades, SSH commands, HTTP requests and SNMP walks.</p>
+    <header class="topbar">
+      <div class="brand">
+        <strong>NetOps Executor</strong>
+        <span id="version" class="muted"></span>
       </div>
-      <a href="docs">API reference ↗</a>
+      <nav id="nav" class="tabs" aria-label="Views" hidden>
+        <a href="#overview" data-view="overview">Overview</a>
+        <a href="#jobs" data-view="jobs">Jobs</a>
+        <a href="#batches" data-view="batches">Batches</a>
+        <a href="#new" data-view="new">New request</a>
+        <a href="#system" data-view="system">System</a>
+      </nav>
+      <div id="pulse" class="pulse" aria-live="polite" hidden></div>
+      <a class="docs" href="docs">API reference ↗</a>
     </header>
-    <main>
-      <section id="login">
-        <h2>Connect</h2>
-        <form id="auth">
-          <label
-            >Bearer token
-            <input
-              id="token"
-              type="password"
-              required
-              autocomplete="off"
-              minlength="32" /></label
-          ><button>Connect</button>
-        </form>
-        <p class="hint">
-          The token stays in this tab’s memory. Configure credentials and SSH
-          host keys on the server.
-        </p>
-      </section>
-      <p id="message" role="status" aria-live="polite"></p>
-      <div id="workspace" hidden>
-        <section id="activity" aria-labelledby="activity-title">
-          <div class="heading">
-            <h2 id="activity-title">Active and held</h2>
-            <div id="activity-summary" class="chips" aria-live="polite"></div>
-          </div>
-          <p class="hint">
-            A job keeps its device locked while it runs, while it waits for a
-            review decision and while it needs recovery. Queued jobs for that
-            device wait until the hold is released.
-          </p>
-          <div id="held"></div>
-          <details id="waiting-details">
-            <summary id="waiting-summary">Queued jobs</summary>
-            <div id="waiting"></div>
-          </details>
-        </section>
-        <div class="columns">
-          <section>
-            <h2>New job</h2>
-            <form id="new-job">
-              <label
-                >Device
-                <input
-                  id="device"
-                  list="inventory"
-                  required
-                  placeholder="Inventory ID or device IP" /><datalist
-                  id="inventory"
-                ></datalist
-              ></label>
-              <label
-                >SSH credential profiles (optional, comma separated)
-                <input
-                  id="credential_profiles"
-                  placeholder="Automatically try eligible profiles"
-              /></label>
-              <label
-                >Queue
-                <select id="queue">
-                  <option value="">Default (upgrade)</option>
-                  <option value="priority">Priority</option>
-                  <option value="upgrade">Upgrade</option>
-                  <option value="scheduled">Scheduled</option>
-                </select></label
-              >
-              <div class="checks">
-                <label
-                  ><input type="checkbox" id="transfer" /> Transfer
-                  images</label
-                ><label
-                  ><input type="checkbox" id="install" /> Install
-                  software</label
-                ><label
-                  ><input type="checkbox" id="reboot" /> Reboot into target
-                  volume</label
-                ><label
-                  ><input type="checkbox" id="create_ucs" /> Create UCS
-                  backup</label
-                ><label
-                  ><input type="checkbox" id="ucs_unencrypted" /> Create UCS
-                  without encryption</label
-                ><label
-                  ><input type="checkbox" id="images_on_device" /> Images
-                  already on device</label
-                ><label
-                  ><input type="checkbox" id="drain" /> Drain virtual addresses
-                  before reboot</label
-                >
+
+    <div id="message" role="status" aria-live="polite"></div>
+
+    <section id="login" class="login">
+      <h1>Connect</h1>
+      <form id="auth">
+        <label
+          >API token
+          <input
+            id="token"
+            type="password"
+            required
+            autocomplete="off"
+            minlength="32"
+        /></label>
+        <button class="primary">Connect</button>
+      </form>
+      <p class="hint">
+        The token stays in this tab’s memory. Credentials and SSH host keys are
+        configured on the server.
+      </p>
+    </section>
+
+    <main id="app" hidden>
+      <section id="view-overview" class="view scroll" aria-label="Overview">
+        <div class="board">
+          <div class="stack">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>Needs you</h2>
+                <span id="needs-count" class="count"></span>
               </div>
-              <label
-                >Target boot volume
-                <input
-                  id="target_volume"
-                  placeholder="Automatic when omitted" /></label
-              ><label
-                >Allowed source versions (comma separated)
-                <input
-                  id="allowed_source_versions"
-                  placeholder="16.1.5, 17.1.1" /></label
-              ><label
-                >Images (ordered JSON array)
-                <textarea id="images" rows="6" spellcheck="false">[]</textarea>
-              </label>
               <p class="hint">
-                Each image needs name, sha256, version, build, and kind (image
-                or hotfix). Install implies transfer and UCS backup. For an
-                engineering hotfix, list only the hotfix: its release's base
-                image must already be on the device.
+                Held for review or recovery. The device stays locked until you
+                manually complete, manually fail or cancel the job.
               </p>
-              <details>
-                <summary>Backup, drain and verification options</summary>
-                <label
-                  >Backup directory under server backup root
-                  <input
-                    id="backup_directory"
-                    placeholder="Uses device ID by default" /></label
-                ><label
-                  >Expected version (required for reboot without install)
-                  <input id="expected_version" /></label
-                ><label>Expected build <input id="expected_build" /></label>
-                <div class="pair">
-                  <label
-                    >Drain to connection count
-                    <input
-                      id="drain_connections"
-                      type="number"
-                      min="0"
-                      placeholder="0 by default" /></label
-                  ><label
-                    >Or percent to drain
-                    <input
-                      id="drain_percent"
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="any"
-                      placeholder="90 = remove 90%"
-                  /></label>
-                </div>
-                <label
-                  >Or drained once a minute drops less than this percent
-                  <input
-                    id="drain_plateau_percent"
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="any"
-                    placeholder="5 = under 5% per minute"
-                /></label>
-                <label
-                  >Drain timeout, seconds
-                  <input
-                    id="drain_timeout"
-                    type="number"
-                    min="0"
-                    value="300" /></label
-                ><label
-                  ><input id="reboot_on_drain_timeout" type="checkbox" /> Reboot
-                  even if drain times out</label
-                ><label
-                  >Install timeout, seconds
-                  <input
-                    id="install_timeout"
-                    type="number"
-                    min="60"
-                    value="3600" /></label
-                ><label
-                  >Reboot timeout, seconds
-                  <input
-                    id="reboot_timeout"
-                    type="number"
-                    min="60"
-                    value="900" /></label
-                ><label
-                  >Validation timeout, seconds
-                  <input
-                    id="validation_timeout"
-                    type="number"
-                    min="0"
-                    value="600"
-                /></label>
-              </details>
-              <div class="actions">
-                <button type="button" id="preview">Preview steps</button
-                ><button type="submit">Queue job</button>
+              <div id="needs" class="cards"></div>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>Running</h2>
+                <span id="running-count" class="count"></span>
               </div>
-            </form>
-            <pre id="plan" aria-live="polite"></pre>
-          </section>
-          <section>
-            <div class="heading">
-              <h2>Jobs</h2>
-              <button id="refresh" type="button">Refresh</button>
-            </div>
-            <p class="hint">
-              Updates every five seconds · one job per device or HA lock group
-            </p>
-            <div class="filters">
-              <label
-                >Find a device or job
-                <input
-                  id="job-search"
-                  type="search"
-                  autocomplete="off"
-                  placeholder="IP, device, kind or job ID" /></label
-              ><label
-                >Status
-                <select id="job-status">
-                  <option value="">All</option>
-                  <option value="active">Active (queued, running or held)</option>
-                  <option value="queued">Queued</option>
-                  <option value="running">Running</option>
-                  <option value="needs_review">Needs review</option>
-                  <option value="recovery_required">Needs recovery</option>
-                  <option value="failed">Failed</option>
-                  <option value="succeeded,completed_with_warnings">Succeeded</option>
-                  <option value="cancelled,expired,resolved,manually_completed">
-                    Cancelled, expired or resolved
-                  </option>
-                </select></label
-              >
-            </div>
-            <div id="jobs"></div>
-          </section>
+              <div id="running" class="cards"></div>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="panel">
+              <div class="panel-head">
+                <h2>Open batches</h2>
+                <a href="#batches" class="link">All batches →</a>
+              </div>
+              <div id="live-batches" class="cards"></div>
+            </section>
+            <section class="panel">
+              <div class="panel-head">
+                <h2>Queued</h2>
+                <span id="queued-count" class="count"></span>
+              </div>
+              <div id="queued" class="rows"></div>
+            </section>
+          </div>
         </div>
-        <section>
-          <h2>API job submission</h2>
-          <p class="hint">
-            Use JSON to submit F5, PAN-OS, EOS or IOS XE waves, commands, HTTP
-            requests or SNMP walks.
-            Authentication stays in server-side credential profiles.
-          </p>
-          <form id="json-submit">
-            <label
-              >Job type
-              <select id="json-kind">
-                <option value="upgrade-batches">Upgrade batch</option>
-                <option value="panos/upgrade-batches">PAN-OS upgrade batch</option>
-                <option value="panos/jobs">PAN-OS upgrade</option>
-                <option value="panos/tech-support/jobs">PAN-OS tech support file</option>
-                <option value="panos/aws-drain/check">PAN-OS AWS drain check (read-only)</option>
-                <option value="eos/upgrade-batches">Arista EOS upgrade batch</option>
-                <option value="password-rotation/jobs">Local account password rotation</option>
-                <option value="password-rotation/panorama/jobs">Panorama-wide password rotation</option>
-                <option value="opengear/jobs">Opengear IM7200 upgrade</option>
-                <option value="opengear/upgrade-batches">Opengear IM7200 upgrade batch</option>
-                <option value="eos/jobs">Arista EOS upgrade</option>
-                <option value="iosxe/upgrade-batches">Cisco IOS XE upgrade batch</option>
-                <option value="iosxe/jobs">Cisco IOS XE upgrade</option>
-                <option value="iosxe/config-compare">Cisco IOS XE config comparison</option>
-                <option value="ios/upgrade-batches">Cisco 2960-X upgrade batch</option>
-                <option value="ios/jobs">Cisco 2960-X upgrade</option>
-                <option value="fortigate/upgrade-batches">FortiGate upgrade batch</option>
-                <option value="fortigate/jobs">FortiGate upgrade</option>
-                <option value="ssh/jobs">SSH commands</option>
-                <option value="http/jobs">HTTP requests</option>
-                <option value="snmp/walks">SNMP walks (v1/v2c/v3)</option>
-              </select></label
-            >
-            <button type="button" id="json-example">Load example</button>
-            <label
-              >Request JSON
-              <textarea
-                id="json-body"
-                rows="12"
-                spellcheck="false"
-                required
-              ></textarea>
-            </label>
-            <button>Submit job</button>
-          </form>
-          <pre id="json-result"></pre>
-          <h3>Batches</h3>
-          <div id="batches"></div>
-          <form id="batch-controls" hidden>
-            <p id="batch-summary"></p>
-            <div class="pair">
-              <label>Operator <input id="batch-operator" /></label>
-              <label>Reason <input id="batch-reason" minlength="5" /></label>
+      </section>
+
+      <section id="view-jobs" class="view split" aria-label="Jobs">
+        <div class="pane list-pane">
+          <div class="filters">
+            <input
+              id="job-search"
+              type="search"
+              autocomplete="off"
+              placeholder="Search IP, device or job ID"
+              aria-label="Search jobs"
+            />
+            <div class="filter-row">
+              <select id="job-kind" aria-label="Job type"></select>
+              <select id="job-status" aria-label="Status">
+                <option value="">Any status</option>
+                <option value="active">Active (queued, running or held)</option>
+                <option value="needs_review,recovery_required">Needs you</option>
+                <option value="running">Running</option>
+                <option value="queued">Queued</option>
+                <option value="needs_review">Needs review</option>
+                <option value="recovery_required">Needs recovery</option>
+                <option value="failed">Failed</option>
+                <option value="succeeded,completed_with_warnings">Succeeded</option>
+                <option value="manually_completed">Manually completed</option>
+                <option value="cancelled,expired,resolved">
+                  Cancelled or expired
+                </option>
+              </select>
             </div>
-            <div class="actions">
-              <button type="button" id="batch-complete">Manually complete batch</button
-              ><button type="button" id="batch-fail">Manually fail batch</button
-              ><button type="button" id="batch-cancel">Cancel batch</button>
-            </div>
-            <p class="hint">
-              Held, running and stuck jobs get the action; jobs that have not
-              started are cancelled; finished jobs are left as they are.
-            </p>
-          </form>
-          <pre id="batch-report"></pre>
-          <details>
-            <summary>Workers and credential profiles</summary>
-            <pre id="workers"></pre>
-            <pre id="credentials"></pre>
-          </details>
-        </section>
-        <section id="detail" hidden>
-          <div class="heading">
-            <h2 id="detail-title">Job</h2>
-            <div class="actions">
-              <button id="rollback">Roll back to previous volume</button
-              ><button id="backup">Download UCS</button>
+            <div id="job-batch-filter" class="filter-chip" hidden></div>
+          </div>
+          <p id="job-count" class="muted list-count"></p>
+          <div id="job-list" class="rows"></div>
+        </div>
+        <div id="job-detail" class="pane detail-pane"></div>
+      </section>
+
+      <section id="view-batches" class="view split" aria-label="Batches">
+        <div class="pane list-pane">
+          <div class="filters">
+            <div class="filter-row">
+              <select id="batch-kind" aria-label="Platform"></select>
+              <select id="batch-state" aria-label="Batch state">
+                <option value="open">Open</option>
+                <option value="closed">Finished or closed</option>
+                <option value="">All</option>
+              </select>
             </div>
           </div>
-          <p id="detail-status"></p>
-          <p id="credential-summary"></p>
-          <form id="operator-controls">
-            <div class="pair">
-              <label>Operator <input id="operator" /></label>
-              <label>Reason <input id="reason" minlength="5" /></label>
-            </div>
-            <p id="gate-summary"></p>
-            <div class="actions">
-              <button type="button" id="complete">Manually complete</button
-              ><button type="button" id="fail">Manually fail</button
-              ><button type="button" id="cancel">Cancel</button>
-            </div>
-            <label
-              ><input type="checkbox" id="worker-stopped" /> For a rollback of a
-              job in recovery: I have stopped its worker</label
-            >
-          </form>
-          <div id="counts"></div>
-          <h3>Execution events</h3>
-          <pre id="events"></pre>
-          <details>
-            <summary>Full job report</summary>
-            <pre id="report"></pre>
-          </details>
+          <p id="batch-count" class="muted list-count"></p>
+          <div id="batch-list" class="rows"></div>
+        </div>
+        <div id="batch-detail" class="pane detail-pane"></div>
+      </section>
+
+      <section id="view-new" class="view split" aria-label="New request">
+        <div class="pane list-pane">
           <p class="hint">
-            Held for review: Manually complete accepts the findings and lets the
-            job finish its remaining steps. Otherwise all three actions stop the
-            job where it is (at its next safe point if it is running) and release
-            the device. A cancel that leaves the device part-way through a change
-            keeps it held in recovery until you complete or fail the job.
+            Pick what to run. Every request is JSON with a ready example; device
+            credentials stay in server-side profiles.
           </p>
-        </section>
-      </div>
+          <div id="catalog"></div>
+        </div>
+        <div id="composer" class="pane detail-pane"></div>
+      </section>
+
+      <section id="view-system" class="view scroll" aria-label="System">
+        <div id="system" class="board"></div>
+      </section>
     </main>
   </body>
 </html>

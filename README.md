@@ -31,10 +31,25 @@ is a shared service identity loaded from `.env` or the service environment.
 the release `version`, which the console header also shows. `GET /api/v1/workers`
 reports worker heartbeats, claim order and the release each worker runs, and `GET /api/v1/queues`
 the backlog per queue. The web console at `/`
-keeps the token only in tab memory and uses the same API. Its **Active and held**
-panel at the top shows every running job and every job holding a device (waiting
-for a review decision or for recovery), with what releases it and the queued jobs
-it blocks; the job list can be filtered by IP, device or job ID, and by status.
+keeps the token only in tab memory and uses the same API. It has five tabs, and
+lists and details scroll on their own:
+
+- **Overview**: what needs you (held for review or recovery), what is running, open
+  batches with their progress, and every queued job with why it is waiting. The
+  counters in the top bar open the matching jobs.
+- **Jobs**: the job list beside the selected job. Filter by IP, device or job ID, by
+  job type (one kind, a platform, or all upgrades), by status, and by batch. Each job
+  shows its batch and wave; clicking the batch narrows the list to that batch. The
+  detail shows the summary, open validation findings, the IOS XE validation report,
+  gate decisions, files, the timeline and every event, with manually complete,
+  manually fail and cancel for any job kind.
+- **Batches**: batches of every platform, open or finished, with each wave's jobs
+  and the batch-level complete, fail and cancel.
+- **New request**: every job and batch type the API accepts, grouped by platform,
+  each with a JSON example, the request's field reference, a step preview where the
+  API has one, and submit.
+- **System**: workers, queues, changed SSH host keys, credential profiles (never
+  secrets) and webhook and email delivery.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
@@ -42,7 +57,7 @@ it blocks; the job list can be filtered by IP, device or job ID, and by status.
 | POST | `/api/v1/plan` | Normalize a single upgrade and show inherited steps without device access |
 | POST | `/api/v1/jobs` | Queue one F5 upgrade/backup/validation job |
 | POST | `/api/v1/upgrade-batches` | Queue ordered waves with per-wave concurrency |
-| GET | `/api/v1/upgrade-batches` or `/{id}` | F5 or PAN-OS batch membership, wave progress and item results |
+| GET | `/api/v1/upgrade-batches` or `/{id}` | Batches of every platform: membership, wave progress, item results and `created` |
 | POST | `/api/v1/panos/plan` | Normalize a PAN-OS upgrade and show its steps without device access |
 | POST | `/api/v1/panos/jobs` | Queue one PAN-OS firewall upgrade through Panorama |
 | POST | `/api/v1/panos/upgrade-batches` | Queue ordered PAN-OS waves by serial with per-wave concurrency |
@@ -72,7 +87,8 @@ it blocks; the job list can be filtered by IP, device or job ID, and by status.
 | POST | `/api/v1/snmp/walks` | Queue SNMP v1/v2c/v3 subtree walks (GETBULK with fallback), GETs and discovery; optional request `credentials` are tried before saved profiles ([details](#snmp-walks)) |
 | GET | `/api/v1/snmp/walks/{id}` | Walk status and per-root progress |
 | GET | `/api/v1/snmp/walks/{id}/results?after=0&limit=500` | Paginated partial/final rows |
-| GET | `/api/v1/jobs?limit=100&offset=0` or `/jobs/{id}` | Jobs and full results/credential audit. `search` finds an IP (exactly, plus its inventory ID), device, kind or job ID; `status` takes statuses or `active` |
+| GET | `/api/v1/jobs?limit=100&offset=0` or `/jobs/{id}` | Jobs and full results/credential audit. `search` finds an IP (exactly, plus its inventory ID), device, kind or job ID; `status` takes statuses or `active`; `kind` takes job kinds (comma-separated); `batch` takes a batch ID. Each job carries `batch` (`id`, `name`, `wave`) when it belongs to one |
+| GET | `/api/v1/jobs/{id}/summary` | The job's report for any job kind: facts, what needs attention, gate decisions and a timeline of milestones |
 | GET | `/api/v1/activity` | What is running, which jobs hold a device (needs review, needs recovery) and the queued jobs each one blocks, and why every queued job is waiting |
 | GET | `/api/v1/queues` | Queued, due and running jobs and workers per queue |
 | GET | `/api/v1/webhooks` | Webhook configuration and delivery backlog |
@@ -205,8 +221,8 @@ recurring backlog:
 Every submission accepts `"queue"` to override the default: single jobs of every
 kind, batches, rollbacks and validation decisions, where it moves the resumed job
 (omitted, the job stays in its queue). A batch's `queue` applies to its members; a
-member's `defaults` or `overrides` entry can set its own. The console's upgrade form
-has a queue selector and every JSON example shows the field. The central application should send `"queue": "priority"` for
+member's `defaults` or `overrides` entry can set its own. Every JSON example in the
+console's New request tab shows the field. The central application should send `"queue": "priority"` for
 manual runs; unmarked SSH, HTTP, SNMP and cipher-scan jobs land in `scheduled`.
 Responses report the queue the job is in. Omitting `queue` keeps the stored request,
 and therefore idempotent replays, identical to earlier releases.
@@ -1914,7 +1930,7 @@ be controlled by remote AAA, SSH access restrictions or MFA; this job does not
 change those settings to make verification pass.
 
 A job waiting at that review gate keeps the device locked, so later jobs for the
-device wait too (the console's Active and held panel shows this). The common
+device wait too (the console's Overview tab shows this). The common
 cause is AAA order: a device that checks TACACS or RADIUS before local accounts
 (`aaa authentication login default group tacacs+ local`) only uses the local
 account when those servers do not answer, so the new local password cannot log

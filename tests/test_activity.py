@@ -104,3 +104,64 @@ def test_status_filter_and_active_shortcut(settings, store, api):
     assert api.get("/api/v1/jobs", params={"status": "bogus"}).status_code == 422
     combined = api.get("/api/v1/jobs", params={"status": "active", "search": "a"}).json()
     assert combined == []
+
+
+def test_jobs_filter_by_kind_and_carry_their_batch(settings, store, api):
+    from netops_executor.execution_models import Batch
+
+    batch = store.create_batch(
+        Batch(name="Change123", waves=[{"wave": 1, "upgrade_at_a_time": 1, "ips": ["192.0.2.1"]}]),
+        "kinds",
+        lambda ip: "endpoint:" + ip,
+    )
+    member = batch["jobs"][0]
+    queued(store, "fw1", kind="panos_upgrade")
+    queued(store, "sw1", kind="iosxe_upgrade")
+    assert [j["kind"] for j in api.get("/api/v1/jobs", params={"kind": "upgrade,rollback"}).json()] == [
+        "upgrade"
+    ]
+    kinds = {
+        j["kind"] for j in api.get("/api/v1/jobs", params={"kind": "panos_upgrade,iosxe_upgrade"}).json()
+    }
+    assert kinds == {"panos_upgrade", "iosxe_upgrade"}
+    assert api.get("/api/v1/jobs", params={"kind": "nonsense"}).status_code == 422
+    # An IP search combines with the kind filter.
+    assert api.get("/api/v1/jobs", params={"kind": "ssh", "search": "192.0.2.1"}).json() == []
+    link = {"id": batch["id"], "name": "Change123", "wave": 1}
+    assert api.get("/api/v1/jobs/" + member["id"]).json()["batch"] == link
+    assert api.get("/api/v1/jobs", params={"kind": "panos_upgrade"}).json()[0]["batch"] is None
+    board = api.get("/api/v1/activity").json()
+    assert next(q for q in board["queued"] if q["id"] == member["id"])["batch"] == link
+
+
+def test_job_summary_reads_like_the_report_for_any_job_type(settings, store, api):
+    job = running(store, "fw1", "w1", kind="panos_upgrade")
+    store.record(job["id"], "w1", "install_started", {"serial": "0079"}, {"error": "commit not confirmed"})
+    store.finish(job["id"], "w1", "recovery_required")
+    store.act(job["id"], "fail", "jason", "left on the old image")
+    summary = api.get(f"/api/v1/jobs/{job['id']}/summary").json()
+    assert summary["kind_label"] == "PAN-OS upgrade" and summary["status_label"] == "Failed"
+    assert {"label": "Job", "value": "PAN-OS upgrade"} in summary["facts"]
+    assert "commit not confirmed" in summary["attention"]
+    assert "Manually failed by jason: left on the old image" in summary["attention"]
+    assert [t["text"] for t in summary["timeline"]] == [
+        "Install started (serial 0079)",
+        "Operator action (action fail, operator jason, reason left on the old image)",
+    ]
+    assert summary["timeline"][0]["elapsed"] == "+0s"
+    assert api.get("/api/v1/jobs/missing/summary").status_code == 404
+
+
+def test_jobs_filter_by_batch_and_batches_say_when_they_were_created(settings, store, api):
+    from netops_executor.execution_models import Batch
+
+    waves = [{"wave": 1, "upgrade_at_a_time": 1, "ips": ["192.0.2.1", "192.0.2.2"]}]
+    batch = store.create_batch(Batch(name="one", waves=waves), "one", lambda ip: "endpoint:" + ip)
+    queued(store, "192.0.2.1", kind="ssh")
+    jobs = api.get("/api/v1/jobs", params={"batch": batch["id"]}).json()
+    assert sorted(j["device"] for j in jobs) == ["192.0.2.1", "192.0.2.2"]
+    assert [
+        j["kind"]
+        for j in api.get("/api/v1/jobs", params={"batch": batch["id"], "search": "192.0.2.1"}).json()
+    ] == ["upgrade"]
+    assert api.get("/api/v1/upgrade-batches").json()[0]["created"] > 0

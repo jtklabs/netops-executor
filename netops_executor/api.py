@@ -28,7 +28,7 @@ from .iosxe_config import compare as compare_configs
 from .iosxe_models import ConfigComparison, IosxeBatch, IosxeUpgradeRequest
 from .metrics import render_metrics
 from .models import Email, JobRequest, Model, Name, Queue, RollbackRequest
-from .notify import EmailSender, Permanent
+from .notify import KINDS, EmailSender, Permanent, attention, facts, reviews, status_label, timeline
 from .opengear_models import OpengearBatch, OpengearUpgradeRequest
 from .panos_models import PanosAwsCheckRequest, PanosBatch, PanosTechSupportRequest, PanosUpgradeRequest
 from .password_devices import check_password_syntax
@@ -43,6 +43,12 @@ from .platforms import DEVICE_TYPES, NETWORK_TYPES, validate_commands
 from .snmp_models import SnmpResults, SnmpWalkRequest
 from .store import Conflict, Store
 from .webhooks import Rejected, WebhookSender, redacted
+
+
+class BatchLink(Model):
+    id: str
+    name: str | None
+    wave: int
 
 
 class JobResponse(Model):
@@ -100,6 +106,37 @@ class JobResponse(Model):
     credential_summary: dict = Field(default_factory=dict)
     control: dict = Field(default_factory=dict)
     validation_gates: list[dict] = Field(default_factory=list)
+    batch: BatchLink | None = Field(
+        default=None, description="The upgrade batch and wave this job belongs to, if any"
+    )
+
+
+class JobFact(Model):
+    label: str
+    value: str
+
+
+class JobReview(Model):
+    phase: str
+    decision: str
+    operator: str
+    reason: str
+
+
+class TimelineEntry(Model):
+    time: float
+    elapsed: str = Field(description="Time since the first milestone, such as +4m 10s")
+    text: str
+
+
+class JobSummary(Model):
+    id: str
+    kind_label: str = Field(description="The job type in words, such as PAN-OS upgrade")
+    status_label: str
+    facts: list[JobFact] = Field(description="Device, software, timing, HA, drain and backup facts")
+    attention: list[str] = Field(description="What an operator should act on or know, most important first")
+    reviews: list[JobReview] = Field(description="Validation gates the job stopped at and what was decided")
+    timeline: list[TimelineEntry] = Field(description="Start, finish and decision milestones")
 
 
 class QueueStatus(Model):
@@ -157,6 +194,7 @@ class BatchResponse(Model):
         description="The operator's complete, fail or cancel that closed the batch: who, why, when",
     )
     device_count: int
+    created: float | None = None
     jobs: list[BatchItem]
     waves: list[dict]
     status_url: str
@@ -232,6 +270,7 @@ class ActivityJob(Model):
     step: str | None = Field(default=None, description="Current step of a running or paused job")
     percent: float | None = None
     error: str | None = Field(default=None, description="Why a job needs recovery, when it recorded one")
+    batch: BatchLink | None = None
 
 
 class Waiting(Model):
@@ -808,14 +847,24 @@ def create_app(settings=None):
             "recovery_required.",
             examples=["active", "needs_review,recovery_required"],
         ),
+        kind: str | None = Query(
+            default=None,
+            description="Comma-separated job kinds, such as `upgrade,rollback` for F5 BIG-IP jobs.",
+            examples=["panos_upgrade", "upgrade,rollback"],
+        ),
+        batch: str | None = Query(default=None, max_length=64, description="Only this upgrade batch's jobs"),
     ):
         store.reap(settings.stale_seconds)
-        statuses = None
+        statuses = kinds = None
         if status:
             statuses = [s.strip() for s in status.split(",") if s.strip()]
             statuses = list(ACTIVE_STATUSES) if statuses == ["active"] else statuses
             if not set(statuses) <= set(JobStatus.__args__):
                 raise HTTPException(422, "unknown job status")
+        if kind:
+            kinds = [k.strip() for k in kind.split(",") if k.strip()]
+            if not set(kinds) <= set(JobResponse.model_fields["kind"].annotation.__args__):
+                raise HTTPException(422, "unknown job kind")
         devices = []
         if search:
             search = search.strip()
@@ -831,8 +880,10 @@ def create_app(settings=None):
                     devices.append(device.host)
             if address:
                 devices.append(address)
-                return store.list(limit, offset, search=None, statuses=statuses, devices=devices, exact=True)
-        return store.list(limit, offset, search=search or None, statuses=statuses, devices=devices)
+                return store.list(
+                    limit, offset, None, statuses, devices, exact=True, kinds=kinds, batch=batch
+                )
+        return store.list(limit, offset, search or None, statuses, devices, kinds=kinds, batch=batch)
 
     @app.get(
         "/api/v1/activity",
@@ -852,6 +903,39 @@ def create_app(settings=None):
     def job(job_id: str):
         store.reap(settings.stale_seconds)
         return store.get(job_id)
+
+    def device_label(device):
+        for item in settings.devices.values():
+            if device in (item.id, item.host) and item.id != item.host:
+                return f"{item.id} ({item.host})"
+        return device
+
+    @app.get(
+        "/api/v1/jobs/{job_id}/summary",
+        dependencies=authenticated,
+        response_model=JobSummary,
+        summary="A job's report in a readable form, for any job type",
+        description="The same facts, attention items, validation reviews and timeline as the job's email "
+        "report, built from the job record and its milestone events.",
+    )
+    def job_summary(job_id: str):
+        record = store.get(job_id)
+        milestones = store.milestones(job_id, limit=200)
+        return {
+            "id": job_id,
+            "kind_label": KINDS.get(record["kind"], record["kind"].replace("_", " ")),
+            "status_label": status_label(record["status"]),
+            "facts": [{"label": name, "value": str(value)} for name, value in facts(record, device_label)],
+            "attention": attention(record),
+            "reviews": [
+                {"phase": phase, "decision": decision, "operator": who or "", "reason": why or ""}
+                for phase, decision, who, why in reviews(record)
+            ],
+            "timeline": [
+                {"time": event["time"], "elapsed": row[1], "text": row[2]}
+                for event, row in zip(milestones, timeline(milestones), strict=True)
+            ],
+        }
 
     @app.get("/api/v1/jobs/{job_id}/events", dependencies=authenticated, response_model=list[EventResponse])
     def events(
@@ -1382,7 +1466,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=panos_tags,
         summary="Queue ordered waves of PAN-OS firewall upgrades by serial",
-        description="Each wave starts only after every earlier item passed validation or was marked done. upgrade_at_a_time bounds concurrency within a wave; HA peers never overlap.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed. upgrade_at_a_time bounds concurrency within a wave; HA peers never overlap.",
     )
     def panos_batch(
         request: PanosBatch,
@@ -1503,7 +1587,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=eos_tags,
         summary="Queue ordered waves of Arista EOS upgrades",
-        description="Each wave starts only after every earlier item passed validation or was marked done. Put MLAG peers in different waves or set mlag_peer so they never reload together.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed. Put MLAG peers in different waves or set mlag_peer so they never reload together.",
     )
     def eos_batch(
         request: EosBatch,
@@ -1551,7 +1635,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=opengear_tags,
         summary="Queue ordered waves of Opengear IM7200 upgrades",
-        description="Each wave starts only after every earlier item passed validation or was marked done.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed.",
     )
     def opengear_batch(
         request: OpengearBatch,
@@ -1599,7 +1683,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=iosxe_tags,
         summary="Queue ordered waves of Cisco IOS XE upgrades",
-        description="Each wave starts only after every earlier item passed validation or was marked done. Put redundant switches in different waves or list them in peers so they never reload together.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed. Put redundant switches in different waves or list them in peers so they never reload together.",
     )
     def iosxe_batch(
         request: IosxeBatch,
@@ -1645,7 +1729,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=ios_tags,
         summary="Queue ordered waves of Catalyst 2960-X upgrades",
-        description="Each wave starts only after every earlier item passed validation or was marked done.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed.",
     )
     def ios_batch(
         request: IosBatch,
@@ -1693,7 +1777,7 @@ def create_app(settings=None):
         response_model=BatchResponse,
         tags=fortigate_tags,
         summary="Queue ordered waves of FortiGate upgrades",
-        description="Each wave starts only after every earlier item passed validation or was marked done. List each FGCP cluster once, by its primary.",
+        description="Each wave starts only after every earlier item passed validation or was manually completed. List each FGCP cluster once, by its primary.",
     )
     def fortigate_batch(
         request: FortigateBatch,
