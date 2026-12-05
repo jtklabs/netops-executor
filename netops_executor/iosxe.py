@@ -93,6 +93,9 @@ def stack(text):
         r"(?m)^\s*(\*?)\s*(\d+)\s+(Active|Standby|Member|Master)\s+(" + MAC + r")\s+\d+\s+\S+\s+(\S+)\s*$",
         text,
     )
+    # `switch N provision <model>` lists a member that is not there; show version, which the
+    # baseline and the post-reload identity check use, never does.
+    rows = [row for row in rows if row[4].lower() != "provisioned"]
     if not rows:
         raise DeviceError("show switch: no recognized members")
     return {n: {"role": role, "mac": mac.lower(), "state": state} for _, n, role, mac, state in rows}
@@ -192,7 +195,9 @@ class Iosxe:
             raise DeviceError("write memory was not acknowledged")
 
     def flash(self, member, name, active=False):
-        return listing(self.text(f"dir flash-{member}:"), name)
+        # flash: is the active member's own flash whatever its switch number; a standalone
+        # switch may have no flash-N: alias at all.
+        return listing(self.text("dir flash:" if active else f"dir flash-{member}:"), name)
 
     def verify(self, name, algorithm):
         output = self.text(f"verify /{algorithm} flash:{name}", timeout=1800)

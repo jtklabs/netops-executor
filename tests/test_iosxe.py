@@ -835,6 +835,7 @@ System Serial Number               : FOC2222B2BB
             "dir flash-1:": "Directory of flash-1:/\n\n  1234  -rw-   1234567890  Oct 1 2026 10:00:00 +00:00  "
             + IMAGE
             + "\n\n11353194496 bytes total (8123456789 bytes free)\n",
+            "dir flash:": "Directory of flash:/\n\n11353194496 bytes total (7000000000 bytes free)\n",
             f"verify /sha512 flash:{IMAGE}": "......Done!\nverify /sha512 (flash:"
             + IMAGE
             + ") = "
@@ -884,6 +885,8 @@ System Serial Number               : FOC2222B2BB
     assert summary["committed"] == {"1": "17.09.05.0.6197", "2": "17.09.05.0.6197"} and summary["inactive"]
     assert not summary["pending"] and not summary["abort_timer"]
     assert ios.flash("1", IMAGE) == (8123456789, 1234567890) and ios.flash("1", "other.bin")[1] is None
+    # The active member is read as flash:, so a standalone switch without flash-1: works.
+    assert ios.flash("1", IMAGE, active=True) == (7000000000, None)
     assert ios.verify(IMAGE, "sha512") == "ab" * 64
     assert ios.unsaved() is False and boot_ok(ios.config("running-config"))
     ios.save()
@@ -967,6 +970,22 @@ class Driver:
 class Redactor:
     def redact(self, text):
         return text
+
+
+def test_a_standalone_switch_with_a_provisioned_member_reads_as_one_member():
+    # `switch 2 provision c9300-48uxm` on a switch that is not stacked.
+    shell = Shell(
+        {
+            "show switch": "Switch/Stack Mac Address : a0b4.3922.1180 - Local Mac Address\n"
+            "                                             H/W   Current\n"
+            "Switch#   Role    Mac Address     Priority Version  State\n"
+            "-------------------------------------------------------------\n"
+            "*1       Active   a0b4.3922.1180     15     V01     Ready\n"
+            " 2       Member   0000.0000.0000     0      V00     Provisioned\n"
+        }
+    )
+    ios = Iosxe(None, None, None, None, None, ssh=shell)
+    assert ios.stack() == {"1": {"role": "Active", "mac": "a0b4.3922.1180", "state": "Ready"}}
 
 
 def session(chunks):
