@@ -1575,9 +1575,18 @@ family has its own image package.
 | `stage_backups` | Default false; only with `stage_only`. Also saves the running configuration (`config_backup`) and `show tech-support` (`tech_support`) under `NETOPS_BACKUP_ROOT` before the copy, as job artifacts, so they can be reviewed ahead of the window; `GET /api/v1/jobs/{id}/backup` returns the configuration. Saved even when the switch already runs the target. The upgrade still takes its own baseline when it starts |
 | `tech_support` | Default true: save `show tech-support` under `NETOPS_BACKUP_ROOT` (`iosxe/<device>`). The running configuration is always saved there, because validation compares with it |
 | `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade, and again right before the install command: the installer checks the switch's own "configuration modified" flag, which any configuration session sets even when nothing changed, and newer releases refuse to start while it is set. False stops instead when they differ |
+| `flash_config_backup` | Default `backup-config.txt`: just before the install, `copy running-config flash:backup-config.txt`, then copy it to every other stack member (`flash-N:`), and check each copy against the running configuration; a mismatch stops before the install. If the upgraded switch comes up without its configuration, restore it with `configure replace flash:backup-config.txt`. Overwritten on each run; a `.txt` or `.cfg` name; `null` skips it. `result.flash_config_backup` records it, and failure notifications repeat the restore command |
 | `save_after_validation` | Default true: `write memory` after validation, so startup-config uses the new release's syntax. Skipped when configuration lines were removed |
 | `clean_old_images` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy. False refuses an upgrade while inactive packages exist |
 | `allow_bundle_conversion` | Default false: a BUNDLE-mode switch stops; true lets the install convert it to INSTALL mode |
+
+Ignore-startup-config: prevalidate reads `show romvar` (a switch that does not answer it stops). When
+`SWITCH_IGNORE_STARTUP_CFG` is set to anything but 0, the switch would reload without its
+configuration: the upgrade runs `no system ignore startupconfig switch all` in configuration mode just
+before the flash backup and install, saves, and stops unless `show romvar` then shows it cleared
+(`result.startup_config`). The install step checks it once more. A preload (`stage_only`) changes
+nothing and ends `completed_with_warnings` with the finding.
+
 | `config_policy` | How the post-upgrade configuration is compared (below) |
 | `minimum_free_bytes` | Flash kept free on every member beyond the image, for package expansion; default 1,500,000,000 |
 | `upload_timeout`, `install_timeout`, `reboot_timeout`, `validation_timeout` | Defaults 5400, 3600, 2700 and 1200 seconds; maximums 14400, 7200, 14400 and 86400. `reboot_timeout` runs from the reload until every original member is back on the target, so a large stack can be given up to 4 hours. `validation_timeout` starts after settling and applies to each validation phase on its own |

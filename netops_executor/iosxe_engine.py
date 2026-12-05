@@ -18,7 +18,7 @@ from functools import partial
 from .config import under
 from .eos_engine import compare
 from .image_cache import cached_image
-from .iosxe import InstallRefused, Iosxe, boot_ok, family, release_in
+from .iosxe import HONOR_STARTUP, InstallRefused, Iosxe, boot_ok, family, ignores_startup, release_in
 from .iosxe_config import compare as compare_configs
 from .iosxe_config import normalized
 from .iosxe_models import IosxeUpgradeRequest, release
@@ -179,6 +179,13 @@ class IosxeRunner(StepRunner):
                 or not all(release_in(v, current) for v in summary["committed"].values())
             ):
                 raise DeviceError("committed image cannot be confirmed on every stack member")
+        ignored = ignores_startup(self.ios.romvar())
+        self.result["startup_config"] = {"ignored": ignored}
+        if ignored and r.stage_only:
+            self.result.setdefault("warnings", []).append(
+                "SWITCH_IGNORE_STARTUP_CFG is set: this switch would boot without its configuration. "
+                "The upgrade job clears it with " + HONOR_STARTUP + "."
+            )
         running_config = self.ios.config("running-config")
         if on_target and not r.stage_only and not boot_ok(running_config):
             raise DeviceError("running the target, but boot system is not flash:packages.conf")
@@ -371,6 +378,41 @@ class IosxeRunner(StepRunner):
             raise DeviceError("configuration changed beyond the boot settings")
         self.event("boot_packages_conf_completed")
 
+    def honor_startup(self):
+        """Clear SWITCH_IGNORE_STARTUP_CFG so the upgraded switch boots with its configuration."""
+        if not ignores_startup(self.ios.romvar()):
+            return
+        self.intent("honor_startup_config", command=HONOR_STARTUP)
+        self.ios.honor_startup_config()
+        self.ios.save()
+        if ignores_startup(self.ios.romvar()):
+            raise DeviceError("SWITCH_IGNORE_STARTUP_CFG is still set after " + HONOR_STARTUP)
+        if self.config_hash() != self.result["pre_validation"]["config_sha256"]:
+            raise DeviceError("configuration changed beyond the startup-config setting")
+        self.result["startup_config"].update(ignored=False, cleared=True)
+        self.event("ignore_startup_config_cleared")
+
+    def flash_backup(self):
+        """The running configuration on every member's flash, verified, for configure replace."""
+        name = self.request.flash_config_backup
+        stack = self.ios.stack()
+        active = next(n for n, s in stack.items() if s["role"] in ("Active", "Master"))
+        running = normalized(self.ios.config("running-config"))
+        self.intent("copy_running_config_to_flash", file=name)
+        self.ios.copy_file("running-config", "flash:" + name)
+        copies = ["flash:" + name] + [f"flash-{n}:{name}" for n in sorted(stack) if n != active]
+        for path in copies[1:]:
+            self.ios.copy_file("flash:" + name, path)
+        for path in copies:
+            if normalized(self.ios.file_text(path)) != running:
+                raise DeviceError(path + " does not match the running configuration")
+        self.result["flash_config_backup"] = {
+            "file": name,
+            "members": sorted(stack),
+            "restore": f"configure replace flash:{name}",
+        }
+        self.event("flash_config_backup_completed", file=name, members=sorted(stack))
+
     def install(self):
         r = self.request
         self.checkpoint()
@@ -383,6 +425,10 @@ class IosxeRunner(StepRunner):
             raise DeviceError("configuration changed since precheck; rerun required")
         if self.ios.install_summary()["pending"]:
             raise DeviceError("install state changed since precheck; rerun required")
+        if ignores_startup(self.ios.romvar()):
+            raise DeviceError(
+                "SWITCH_IGNORE_STARTUP_CFG is set; the switch would boot without its configuration"
+            )
         if r.save_config:
             # The installer checks the switch's own "configuration modified" flag, which any
             # configuration session sets even when nothing changed. Matching running and startup
@@ -611,6 +657,10 @@ class IosxeRunner(StepRunner):
             + [
                 ("save_config", self.save),
                 ("boot_packages_conf", self.boot),
+                ("honor_startup_config", self.honor_startup),
+            ]
+            + ([("flash_config_backup", self.flash_backup)] if r.flash_config_backup else [])
+            + [
                 ("install", self.install),
                 ("settle", self.settle),
                 ("validate_system", lambda: self.validate("validate_system", self.system_sample)),
@@ -642,6 +692,9 @@ class IosxeRunner(StepRunner):
             return
         self.result["validated_version"] = r.target_version
         self.result["validation_accepted"] = True
+
+    def warnings(self):
+        return bool(self.result.get("warnings"))
 
     def unsafe(self):
         # A started install may have activated an unvalidated image; a BUNDLE switch whose

@@ -39,6 +39,8 @@ PACKAGES_CONF = re.compile(
 REMOVE = re.compile(r"(?i)Do you want to remove the above files\?\s*\[y/n\]\s*$")
 DESTINATION = re.compile(r"(?i)Destination filename\s*\[[^\]\r\n]*\]\?\s*$")
 BOOT_COMMANDS = ("no boot system", "boot system flash:packages.conf", "no boot manual")
+OVERWRITE = re.compile(r"(?i)Do you want to over\s?write\?\s*\[confirm\]\s*$")
+HONOR_STARTUP = "no system ignore startupconfig switch all"
 SECONDS = {"year": 31536000, "week": 604800, "day": 86400, "hour": 3600, "minute": 60, "second": 1}
 
 
@@ -127,6 +129,13 @@ def listing(text, name):
         raise DeviceError("dir did not report free space")
     size = re.search(r"(?m)^\s*\d+\s+-[rwx-]+\s+(\d+)\s+.*\s" + re.escape(name) + r"\s*$", text)
     return int(free[1]), int(size[1]) if size else None
+
+
+def ignores_startup(romvar):
+    """Whether show romvar has SWITCH_IGNORE_STARTUP_CFG set: the switch would boot without its
+    startup configuration. Unset, empty or 0 is the normal state."""
+    values = re.findall(r"(?m)^\s*SWITCH_IGNORE_STARTUP_CFG\s*=\s*(\S*)", romvar)
+    return any(v not in ("", "0") for v in values)
 
 
 def boot_ok(config):
@@ -233,6 +242,28 @@ class Iosxe:
         output, _ = self.ssh.dialogue("install remove inactive", [(REMOVE, "y")], timeout, progress=progress)
         if INSTALL_FAILURE.search(output) or "SUCCESS" not in output:
             raise DeviceError("install remove inactive did not report success")
+
+    def romvar(self):
+        output = self.text("show romvar")
+        if not re.search(r"(?m)^\s*[A-Z][A-Z0-9_]+\s*=", output):
+            raise DeviceError("show romvar listed no ROMMON variables")
+        return output
+
+    def honor_startup_config(self):
+        result = self.ssh.execute(HONOR_STARTUP, 60, mode="config")
+        if result["cli_error"]:
+            raise DeviceError(HONOR_STARTUP + " was rejected")
+
+    def copy_file(self, source, destination):
+        output, _ = self.ssh.dialogue(
+            f"copy {source} {destination}", [(DESTINATION, ""), (OVERWRITE, "")], 300
+        )
+        if not re.search(r"\d+ bytes copied", output):
+            raise DeviceError(f"copy {source} {destination} did not report bytes copied")
+
+    def file_text(self, path):
+        # A configuration can hold banner text that looks like a CLI error; callers compare it.
+        return self.text("more " + path, timeout=300, check=False)
 
     def configure_boot(self):
         for command in BOOT_COMMANDS:

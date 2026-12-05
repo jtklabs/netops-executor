@@ -182,6 +182,14 @@ class IosxeUpgradeRequest(UpgradeRequest):
         "(tech_support) before the copy, for review ahead of the window. The upgrade still takes its own baseline.",
     )
     config_backup: bool = True
+    flash_config_backup: (
+        Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(?:txt|cfg)$")] | None
+    ) = Field(
+        default="backup-config.txt",
+        description="Just before the install, copy the running configuration to this file on every "
+        "member's flash and verify it, so `configure replace flash:<file>` can restore it if the "
+        "upgraded switch loses its configuration; overwritten each run; null skips it",
+    )
     tech_support: bool = Field(default=True, description="Save show tech-support before changes.")
     save_config: bool = Field(
         default=True, description="write memory when running and startup configuration differ before install"
@@ -250,6 +258,10 @@ class IosxeUpgradeRequest(UpgradeRequest):
             + [
                 "write_memory_if_unsaved",
                 "boot_packages_conf_if_needed",
+                "clear_ignore_startup_config_if_set",
+            ]
+            + (["copy_running_config_to_flash"] if self.flash_config_backup else [])
+            + [
                 "install_add_activate_commit",
                 "verify_stack_on_target",
                 "validate_system_and_config",

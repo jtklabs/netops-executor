@@ -15,6 +15,7 @@ from netops_executor.iosxe import (
     InstallRefused,
     Iosxe,
     boot_ok,
+    ignores_startup,
     install_summary,
     listing,
     members,
@@ -174,6 +175,8 @@ class FakeSwitch:
         self.copy_fails = False
         self.modified = False
         self.summary_after_refusal = None
+        self.ignore_startup = "0"
+        self.honor_fails = False
         self.calls = []
 
     def check(self):
@@ -257,6 +260,33 @@ class FakeSwitch:
         for files in self.files.values():
             files.clear()
 
+    def romvar(self):
+        self.check()
+        return (
+            "SWITCH_NUMBER=1\nSWITCH_IGNORE_STARTUP_CFG="
+            + self.ignore_startup
+            + "\nBOOT=flash:packages.conf;\n"
+        )
+
+    def honor_startup_config(self):
+        self.calls.append("no system ignore startupconfig switch all")
+        self.modified = True
+        if not self.honor_fails:
+            self.ignore_startup = "0"
+
+    def copy_file(self, source, destination):
+        self.calls.append(f"copy {source} {destination}")
+        member, name = destination.split(":")
+        member = member.removeprefix("flash").lstrip("-") or "1"
+        self.files[member][name] = (
+            self.running.encode() if source == "running-config" else self.files["1"][source.split(":")[1]]
+        )
+
+    def file_text(self, path):
+        member, name = path.split(":")
+        member = member.removeprefix("flash").lstrip("-") or "1"
+        return self.files[member].get(name, b"%Error opening " + path.encode()).decode()
+
     def configure_boot(self):
         self.calls.append("boot")
         self.running = self.running.replace(
@@ -323,6 +353,8 @@ def test_upgrade_tolerates_release_rendering_and_saves_new_syntax(settings, stor
         "upload " + IMAGE,
         "verify sha512 " + IMAGE,
         "write memory",
+        "copy running-config flash:backup-config.txt",
+        "copy flash:backup-config.txt flash-2:backup-config.txt",
         "write memory",
         "install " + IMAGE,
         "write memory",
@@ -740,6 +772,90 @@ def test_a_null_tolerance_requires_every_neighbor_and_sessions_default_to_ninety
     assert compare_traffic(sessions, {"access_sessions": 108, "gaps": []}, policy, counts=counts)[0] == []
     critical, _, _ = compare_traffic(sessions, {"access_sessions": 100, "gaps": []}, policy, counts=counts)
     assert critical == ["access_sessions count 100 is below 90% of 120"]
+
+
+def test_running_config_is_copied_to_every_members_flash_and_verified(settings, store, image_file):
+    switch = FakeSwitch()
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    for member in ("1", "2"):
+        assert normalized(switch.files[member]["backup-config.txt"].decode()) == normalized(BEFORE)
+    assert job["result"]["flash_config_backup"] == {
+        "file": "backup-config.txt",
+        "members": ["1", "2"],
+        "restore": "configure replace flash:backup-config.txt",
+    }
+    # The copy is taken after the pre-install checks and before the install.
+    assert switch.calls.index("copy running-config flash:backup-config.txt") < switch.calls.index(
+        "install " + IMAGE
+    )
+    switch = FakeSwitch()
+    job = run(settings, store, switch, image_file, device="192.0.2.45", flash_config_backup=None)
+    assert job["status"] == "succeeded" and not any(c.startswith("copy running") for c in switch.calls)
+
+
+def test_a_flash_copy_that_does_not_match_stops_before_the_install(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.file_text = lambda path: "hostname truncated\n"
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "failed" and "does not match the running configuration" in job["result"]["error"]
+    assert not any(c.startswith("install") for c in switch.calls)
+
+
+@pytest.mark.parametrize("name", ["packages.conf", "x.bin", "../backup.txt", "flash:backup.txt"])
+def test_the_flash_backup_name_is_a_plain_txt_or_cfg_file(name, image_file):
+    with pytest.raises(ValueError):
+        IosxeUpgradeRequest(
+            device="sw1",
+            target_version=TARGET,
+            allowed_source_versions=["17.9.5"],
+            image=image_file,
+            flash_config_backup=name,
+        )
+
+
+def test_ignore_startup_config_is_cleared_saved_and_confirmed_before_the_install(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.ignore_startup = "1"
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    calls = switch.calls
+    honor = calls.index("no system ignore startupconfig switch all")
+    # Saved right after the change, and the installer later sees a saved configuration.
+    assert calls[honor + 1] == "write memory" and honor < calls.index("install " + IMAGE)
+    assert job["result"]["startup_config"] == {"ignored": False, "cleared": True}
+    assert switch.ignore_startup == "0"
+
+
+def test_ignore_startup_config_that_will_not_clear_stops_before_the_install(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.ignore_startup = "1"
+    switch.honor_fails = True
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "failed"
+    assert "SWITCH_IGNORE_STARTUP_CFG is still set" in job["result"]["error"]
+    assert not any(c.startswith("install") for c in switch.calls)
+
+
+def test_a_preload_reports_ignore_startup_config_without_changing_it(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.ignore_startup = "1"
+    job = run(settings, store, switch, image_file, stage_only=True)
+    assert job["status"] == "completed_with_warnings", job["result"]
+    assert "SWITCH_IGNORE_STARTUP_CFG is set" in job["result"]["warnings"][0]
+    assert switch.ignore_startup == "1" and "no system ignore startupconfig switch all" not in switch.calls
+
+
+def test_romvar_parsing():
+    assert not ignores_startup("SWITCH_NUMBER=1\nBOOT=flash:packages.conf;\n")
+    assert not ignores_startup("SWITCH_IGNORE_STARTUP_CFG = 0\n")
+    assert not ignores_startup("SWITCH_IGNORE_STARTUP_CFG=\n")
+    assert ignores_startup("ROMMON variables:\nSWITCH_IGNORE_STARTUP_CFG=1\n")
+    shell = Shell({"show romvar": "ROMMON variables:\nSWITCH_NUMBER = 1\nSWITCH_IGNORE_STARTUP_CFG = 1\n"})
+    assert ignores_startup(Iosxe(None, None, None, None, None, ssh=shell).romvar())
+    shell = Shell({"show romvar": "nothing useful"})
+    with pytest.raises(DeviceError, match="no ROMMON variables"):
+        Iosxe(None, None, None, None, None, ssh=shell).romvar()
 
 
 @pytest.mark.parametrize("seconds,ok", [(14400, True), (14401, False)])

@@ -238,6 +238,12 @@ def attention(job):
             "The device may be part-way through a change. Check it, then record the outcome with "
             f"POST /api/v1/jobs/{job['id']}/resolve."
         )
+    backup = result.get("flash_config_backup")
+    if backup and job["status"] in ("recovery_required", "failed", "needs_review"):
+        items.append(
+            f"The pre-install configuration is on the switch as flash:{backup['file']} "
+            f"(every member); restore it with {backup['restore']}."
+        )
     if result.get("cancelled_at"):
         items.append(f"Cancelled during {humanize(result['cancelled_at']).lower()}.")
     if result.get("address_restore_failed"):
