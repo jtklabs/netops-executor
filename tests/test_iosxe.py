@@ -11,7 +11,16 @@ from netops_executor.api import create_app
 from netops_executor.config import Device
 from netops_executor.eos_engine import compare as compare_traffic
 from netops_executor.execution_models import ValidationDecision
-from netops_executor.iosxe import Iosxe, boot_ok, install_summary, listing, members, stack, uptime_seconds
+from netops_executor.iosxe import (
+    InstallRefused,
+    Iosxe,
+    boot_ok,
+    install_summary,
+    listing,
+    members,
+    stack,
+    uptime_seconds,
+)
 from netops_executor.iosxe_config import compare, normalized
 from netops_executor.iosxe_engine import IosxeRunner, masked
 from netops_executor.iosxe_models import (
@@ -163,6 +172,8 @@ class FakeSwitch:
         self.lost_member = None
         self.install_output = None
         self.copy_fails = False
+        self.modified = False
+        self.summary_after_refusal = None
         self.calls = []
 
     def check(self):
@@ -211,6 +222,7 @@ class FakeSwitch:
     def save(self):
         self.calls.append("write memory")
         self.startup = self.running
+        self.modified = False
 
     def flash(self, member, name, active=False):
         self.check()
@@ -253,6 +265,13 @@ class FakeSwitch:
 
     def install(self, name, timeout, progress):
         self.calls.append("install " + name)
+        if self.modified:
+            # Newer releases refuse rather than ask, before adding anything.
+            if self.summary_after_refusal:
+                self.summary.update(self.summary_after_refusal)
+            raise InstallRefused(
+                "the installer refused to start because the switch reports unsaved configuration"
+            )
         progress("install_add_activate_commit: Activating PACKAGE")
         if self.install_output:
             raise DeviceError(self.install_output)
@@ -304,6 +323,7 @@ def test_upgrade_tolerates_release_rendering_and_saves_new_syntax(settings, stor
         "upload " + IMAGE,
         "verify sha512 " + IMAGE,
         "write memory",
+        "write memory",
         "install " + IMAGE,
         "write memory",
     ]
@@ -338,7 +358,8 @@ def test_removed_lines_warn_with_masked_secrets_and_keep_startup(settings, store
     assert "snmp-server community <redacted> RO" in finding["objects"]
     assert "interface GigabitEthernet1/0/1 > description uplink" in finding["objects"]
     assert "s3cret" not in str(result)
-    assert result["post_save"]["saved"] is False and switch.calls.count("write memory") == 0
+    # Saved only before the install; never after validation, so startup keeps the removed lines.
+    assert result["post_save"]["saved"] is False and switch.calls[-2:] == ["write memory", "install " + IMAGE]
     private = next(a for a in result["artifacts"] if a["kind"] == "config_differences")
     path = settings.backup_root / private["path"]
     assert "- snmp-server community s3cret RO" in path.read_text()
@@ -480,6 +501,40 @@ def test_configuration_change_after_baseline_stops_the_install(settings, store, 
     switch.verify = verify
     job = run(settings, store, switch, image_file, tech_support=False)
     assert job["status"] == "failed" and "configuration changed since precheck" in job["result"]["error"]
+
+
+def test_a_config_session_that_changed_nothing_is_saved_before_the_install(settings, store, image_file):
+    # Running and startup text match, but a configuration session set the switch's own flag.
+    switch = FakeSwitch()
+    switch.modified = True
+    job = run(settings, store, switch, image_file, tech_support=False)
+    assert job["status"] == "succeeded", job["result"]
+    install = switch.calls.index("install " + IMAGE)
+    assert switch.calls[install - 1] == "write memory"
+    steps = [(e["step"], e["data"].get("reason")) for e in store.events(job["id"], 0, 1000)]
+    assert ("write_memory_completed", "before_install") in steps
+
+
+def test_an_installer_refusal_that_changed_nothing_fails_without_recovery(settings, store, image_file):
+    # save_config false: nothing saves for us, and the installer refuses to start.
+    switch = FakeSwitch()
+    switch.modified = True
+    job = run(settings, store, switch, image_file, tech_support=False, save_config=False)
+    assert job["status"] == "failed" and not job["lock_held"], job["result"]
+    assert job["result"]["install"]["status"] == "refused"
+    error = job["result"]["error"]
+    assert "unsaved configuration" in error and "nothing was installed" in error
+    assert "save the configuration and run the job again" in error
+    assert switch.calls.count("install " + IMAGE) == 1 and "write memory" not in switch.calls
+
+
+def test_an_installer_refusal_that_left_install_state_requires_recovery(settings, store, image_file):
+    switch = FakeSwitch()
+    switch.modified = True
+    switch.summary_after_refusal = {"pending": True}
+    job = run(settings, store, switch, image_file, tech_support=False, save_config=False)
+    assert job["status"] == "recovery_required" and job["lock_held"]
+    assert "inspect the switch" in job["result"]["error"]
 
 
 def test_installer_failure_and_missing_member_require_recovery(settings, store, image_file):
@@ -840,6 +895,18 @@ def test_dialogue_answers_known_prompts_and_tolerates_the_reload():
         ]
     )
     with pytest.raises(DeviceError, match="reported a failure"):
+        Iosxe(None, None, None, None, None, ssh=ssh).install("x.bin", 60, lambda line: None)
+    ssh = session(
+        [
+            "install add file flash:x.bin activate commit\n"
+            "install_add_activate_commit: START Sat Dec 05 02:20:54 UTC 2026\n"
+            "install_add_activate_commit: Adding PACKAGE\n"
+            " [1] Switch 1 FAILED: System configuration has been modified. "
+            "Please save configuration and resubmit command.\n"
+            "FAILED: install_add_activate_commit /mnt/sd3/user/x.bin Sat Dec 05 02:20:54 UTC 2026\nsw1#"
+        ]
+    )
+    with pytest.raises(InstallRefused, match="unsaved configuration"):
         Iosxe(None, None, None, None, None, ssh=ssh).install("x.bin", 60, lambda line: None)
 
 

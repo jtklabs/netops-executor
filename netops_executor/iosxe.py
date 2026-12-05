@@ -23,6 +23,12 @@ INSTALL_FAILURE = re.compile(
     r"(?im)(?:^\s*(?:FAILED|ERROR|ABORTED)\b|^\s*%\s*Error\b"
     r"|\binstall_[a-z_]+:\s*(?:FAIL(?:ED|URE)?|ERROR|ABORT(?:ED)?)\b)"
 )
+# Releases that refuse rather than ask while the switch's own "configuration modified" flag is
+# set. Any configuration session sets it, even one that changed nothing, so matching running
+# and startup text does not clear it; only a save does.
+UNSAVED_REFUSAL = re.compile(
+    r"(?i)System configuration has been modified\.\s*Please save configuration and resubmit"
+)
 RELOAD = re.compile(
     r"(?is)(?:Do you want to proceed|proceed with reload|reload of the system).*?\[y/n\]\s*[:?]?\s*$"
 )
@@ -34,6 +40,10 @@ REMOVE = re.compile(r"(?i)Do you want to remove the above files\?\s*\[y/n\]\s*$"
 DESTINATION = re.compile(r"(?i)Destination filename\s*\[[^\]\r\n]*\]\?\s*$")
 BOOT_COMMANDS = ("no boot system", "boot system flash:packages.conf", "no boot manual")
 SECONDS = {"year": 31536000, "week": 604800, "day": 86400, "hour": 3600, "minute": 60, "second": 1}
+
+
+class InstallRefused(DeviceError):
+    """The installer refused to start, before adding anything."""
 
 
 def release_in(value, target):
@@ -234,6 +244,11 @@ class Iosxe:
             progress=progress,
             disconnect_ok=True,
         )
+        if UNSAVED_REFUSAL.search(output):
+            raise InstallRefused(
+                "the installer refused to start because the switch reports unsaved configuration "
+                "changes (System configuration has been modified)"
+            )
         if INSTALL_FAILURE.search(output):
             raise DeviceError("install add reported a failure: " + INSTALL_FAILURE.search(output)[0].strip())
         if not disconnected and not re.search(r"SUCCESS|Install will reload|Reloading", output, re.I):

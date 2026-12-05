@@ -1573,7 +1573,7 @@ family has its own image package.
 | `peers` | Inventory IDs or IPs reserved for the whole job, so HSRP partners or redundant uplink switches never reload at the same time |
 | `stage_only` | Preload: copy and verify the image only (with `clean_old_images` when needed); no backups, saves, boot changes or install |
 | `tech_support` | Default true: save `show tech-support` under `NETOPS_BACKUP_ROOT` (`iosxe/<device>`). The running configuration is always saved there, because validation compares with it |
-| `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade; false stops instead |
+| `save_config` | Default true: `write memory` when running and startup configuration differ before the upgrade, and again right before the install command: the installer checks the switch's own "configuration modified" flag, which any configuration session sets even when nothing changed, and newer releases refuse to start while it is set. False stops instead when they differ |
 | `save_after_validation` | Default true: `write memory` after validation, so startup-config uses the new release's syntax. Skipped when configuration lines were removed |
 | `clean_old_images` | Default true: `install remove inactive` before the copy when inactive packages exist or flash is short. It also deletes unused `.bin` files, so it never runs after the copy. False refuses an upgrade while inactive packages exist |
 | `allow_bundle_conversion` | Default false: a BUNDLE-mode switch stops; true lets the install convert it to INSTALL mode |
@@ -1671,7 +1671,11 @@ and timeouts work as for PAN-OS (`validate_system`, `validate_traffic`,
 Failures before the install end `failed` with nothing changed beyond a removed inactive
 package set, a copied image, a saved configuration and, on an INSTALL-mode switch, a
 corrected boot variable. Once the install is sent, a failure ends `recovery_required`
-and keeps the reservations; so does a failure after the boot variable was changed on a
+and keeps the reservations, with one exception: when the installer refuses to start
+(`System configuration has been modified. Please save configuration and resubmit
+command.`) and `show install summary` then shows nothing pending, nothing inactive and the
+original release committed on every member, the job ends `failed` and releases the switch
+(`result.install.status` is `refused`); so does a failure after the boot variable was changed on a
 BUNDLE-mode switch. `result.rollback` records the previous release and mode. Recovery
 uses the switch's own rollback points (`show install rollback`, then `install rollback
 to id <n>`), or a new job to the previous release. IOS XE upgrades are tested against

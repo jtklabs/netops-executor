@@ -18,7 +18,7 @@ from functools import partial
 from .config import under
 from .eos_engine import compare
 from .image_cache import cached_image
-from .iosxe import Iosxe, boot_ok, family, release_in
+from .iosxe import InstallRefused, Iosxe, boot_ok, family, release_in
 from .iosxe_config import compare as compare_configs
 from .iosxe_config import normalized
 from .iosxe_models import IosxeUpgradeRequest, release
@@ -365,6 +365,13 @@ class IosxeRunner(StepRunner):
             raise DeviceError("configuration changed since precheck; rerun required")
         if self.ios.install_summary()["pending"]:
             raise DeviceError("install state changed since precheck; rerun required")
+        if r.save_config:
+            # The installer checks the switch's own "configuration modified" flag, which any
+            # configuration session sets even when nothing changed. Matching running and startup
+            # text does not clear it, and newer releases refuse instead of asking; a save does.
+            self.event("write_memory_started", reason="before_install")
+            self.ios.save()
+            self.event("write_memory_completed", reason="before_install")
         self.result["install"] = {"image": r.image.name, "status": "started"}
         self.result["reboot_requested_at"] = datetime.now(timezone.utc).isoformat()
         self.intent("install_add_activate_commit", image=r.image.name)
@@ -374,12 +381,35 @@ class IosxeRunner(StepRunner):
                 r.install_timeout,
                 lambda line: self.report("install", self.device.id, status=line),
             )
+        except InstallRefused as exc:
+            self.refused(exc)
         except DeviceError as exc:
             if "reported a failure" in str(exc) or "without success" in str(exc):
                 raise
             # A deadline or dropped session leaves the outcome to fresh observations.
             self.event("install_response_uncertain")
         self.await_reload()
+
+    def refused(self, exc):
+        """The installer refused before adding anything: prove nothing changed, then fail cleanly."""
+        summary, source = self.ios.install_summary(), self.result["rollback"]["version"]
+        untouched = (
+            not summary["pending"]
+            and not summary["inactive"]
+            and set(summary["committed"]) == set(self.result["source"]["members"])
+            and all(release_in(v, source) for v in summary["committed"].values())
+        )
+        if not untouched:
+            # Status stays "started": the switch needs inspection before anything else.
+            raise DeviceError(str(exc) + "; install state changed, inspect the switch") from None
+        self.result["install"]["status"] = "refused"
+        self.event("install_refused", message=str(exc))
+        advice = (
+            "save the configuration and run the job again"
+            if not self.request.save_config
+            else "something changed the configuration during the job; run it again"
+        )
+        raise DeviceError(str(exc) + "; nothing was installed, " + advice) from None
 
     def await_reload(self):
         """Wait until every original member answers on the target, Ready and freshly booted."""
