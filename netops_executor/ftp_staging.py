@@ -49,12 +49,16 @@ class OneShotFTP:
             if port == exclude:
                 continue
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            # This server closes first, so each port it used sits in TIME_WAIT for about a
+            # minute; without SO_REUSEADDR back-to-back stagings run out of ports. A port
+            # another job is listening on is still refused.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 sock.bind((self.bind, port))
+                sock.listen(1)
             except OSError:
                 sock.close()
                 continue
-            sock.listen(1)
             sock.settimeout(1)
             return sock, port
         raise FTPError("no free staging port in NETOPS_STAGING_PORTS")

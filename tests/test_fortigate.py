@@ -12,7 +12,7 @@ from netops_executor.config import Device, HTTPTarget
 from netops_executor.fortigate_engine import FortigateRunner
 from netops_executor.fortigate_models import FortigateBatch, FortigateUpgradeRequest
 from netops_executor.fortinet import Fortigate, compare_configs, ha_status, partitions, status
-from netops_executor.ftp_staging import OneShotFTP
+from netops_executor.ftp_staging import FTPError, OneShotFTP
 from netops_executor.iosxe_models import IosxeConfigPolicy
 from netops_executor.ssh import DeviceError
 
@@ -358,6 +358,31 @@ def test_cluster_that_does_not_resync_requires_recovery(settings, store, staging
     fgt.after_sync = {"FG6H0E02": "out-of-sync"}
     job = run(settings, store, fgt, staging, cluster_timeout=600)
     assert job["status"] == "recovery_required" and "not verified before timeout" in job["result"]["error"]
+
+
+def test_staging_ports_are_reused_after_a_transfer_but_never_shared(tmp_path):
+    import socket
+
+    image = tmp_path / IMAGE
+    image.write_bytes(CONTENT)
+    port = 42230
+    # A finished staging: the server side closed first, leaving the port in TIME_WAIT.
+    listener = socket.create_server(("127.0.0.1", port))
+    client = socket.create_connection(("127.0.0.1", port))
+    served, _ = listener.accept()
+    served.close()
+    client.recv(1)
+    client.close()
+    listener.close()
+    server = OneShotFTP(image, "127.0.0.1", "127.0.0.1", range(port, port + 1), timeout=30)
+    sock, used = server.listen()
+    try:
+        assert used == port
+        # A port another staging is listening on is never shared.
+        with pytest.raises(FTPError, match="no free staging port"):
+            server.listen()
+    finally:
+        sock.close()
 
 
 def test_one_time_ftp_serves_one_file_to_one_address(tmp_path):

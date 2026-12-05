@@ -97,12 +97,14 @@ def test_search_finds_a_device_by_ip_exactly_and_by_its_inventory_id(settings, s
 
 
 def test_status_filter_and_active_shortcut(settings, store, api):
-    done = running(store, "a", "w1")
+    # Names with letters outside hex, so a search never also matches a job ID prefix.
+    done = running(store, "sw-done", "w1")
     store.finish(done["id"], "w1", "succeeded")
-    waiting = queued(store, "b")
+    waiting = queued(store, "sw-wait")
     statuses = {j["id"]: j["status"] for j in api.get("/api/v1/jobs", params={"status": "active"}).json()}
     assert statuses == {waiting["id"]: "queued"}
     assert [j["id"] for j in api.get("/api/v1/jobs", params={"status": "succeeded"}).json()] == [done["id"]]
     assert api.get("/api/v1/jobs", params={"status": "bogus"}).status_code == 422
-    combined = api.get("/api/v1/jobs", params={"status": "active", "search": "a"}).json()
+    assert [j["id"] for j in api.get("/api/v1/jobs", params={"search": "done"}).json()] == [done["id"]]
+    combined = api.get("/api/v1/jobs", params={"status": "active", "search": "done"}).json()
     assert combined == []
