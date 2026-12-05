@@ -12,7 +12,6 @@ from netops_executor.admin_password import PasswordCheckUnavailable, matches_adm
 from netops_executor.api import create_app
 from netops_executor.credentials import Credential
 from netops_executor.engine import Runner
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.models import JobRequest
 from netops_executor.ssh import DeviceError
 
@@ -63,18 +62,8 @@ def provision(settings, store, **kwargs):
     return vault
 
 
-def resume(settings, store, job, fake, action):
-    gate = next(g for g in job["validation_gates"] if g["state"] == "open")
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            action=action,
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="Checked admin password through the management console",
-        ),
-    )
+def resume(settings, store, job, fake):
+    store.act(job["id"], "complete", "jason", "Checked admin password through the management console")
     claimed = store.claim("resumed")
     clock = Clock()
     Runner(settings, store, claimed, "resumed", fake, clock.sleep, clock.clock).run()
@@ -148,22 +137,19 @@ def test_no_profile_or_wrong_target_pauses_before_mutation(settings, store):
     assert not fake.resets and not fake.reboots and not fake.installs and not fake.ssh.commands
 
 
-@pytest.mark.parametrize("action", ["accept", "retry"])
-def test_precheck_review_continues_upgrade_with_audit(settings, store, action):
+def test_precheck_review_continues_upgrade_with_audit(settings, store):
     provision(settings, store)
     fake = AdminDevice("old")
     policy = {"remediate": False, "after": False}
     job, fake = execute(settings, store, reboot_options(admin_password=policy), fake)
     assert job["status"] == "needs_review"
-    if action == "retry":
-        fake.password = EXPECTED
-    job = resume(settings, store, job, fake, action)
-    assert job["status"] == ("completed_with_warnings" if action == "accept" else "succeeded"), job["result"]
+    job = resume(settings, store, job, fake)
+    assert job["status"] == "manually_completed", job["result"]
+    assert job["result"]["manual_validations"][0]["operator"] == "jason"
     assert not fake.resets and fake.reboots == ["HD1.2"]
 
 
-@pytest.mark.parametrize("action", ["accept", "retry"])
-def test_postcheck_review_never_repeats_upgrade(settings, store, image, action):
+def test_postcheck_review_never_repeats_upgrade(settings, store, image):
     provision(settings, store)
     fake = AdminDevice(after_reboot="changed")
     fake.ignore_reset = True
@@ -176,10 +162,10 @@ def test_postcheck_review_never_repeats_upgrade(settings, store, image, action):
     check = job["result"]["admin_password"]["checks"][-1]
     assert check["reset_attempted"] and not check["remediated"]
     fake.ignore_reset = False
-    job = resume(settings, store, job, fake, action)
-    assert job["status"] == ("completed_with_warnings" if action == "accept" else "succeeded"), job["result"]
+    job = resume(settings, store, job, fake)
+    assert job["status"] == "manually_completed", job["result"]
     assert len(fake.installs) == 1 and fake.reboots == ["HD1.2"]
-    assert len(fake.resets) == (1 if action == "accept" else 2)
+    assert len(fake.resets) == 1
 
 
 def test_unverifiable_hash_is_reviewed_without_blind_reset(settings, store):
@@ -197,7 +183,7 @@ def test_uncertain_password_write_is_fenced(settings, store, cancel):
     provision(settings, store)
     fake = AdminDevice("old")
     if cancel:
-        fake.after_reset = lambda: store.cancel(store.list()[0]["id"])
+        fake.after_reset = lambda: store.act(store.list()[0]["id"], "cancel")
     else:
         fake.reset_error = True
     job, fake = execute(settings, store, reboot_options(admin_password={}), fake)
@@ -273,27 +259,3 @@ def test_password_reset_uses_stdin_and_preserves_special_characters(settings):
     assert command == "tmsh -q" and EXPECTED not in command
     assert shlex.split(stdin.splitlines()[0])[-1] == EXPECTED
     assert stdin.endswith("\nquit\n")
-
-
-def test_precheck_retry_uses_updated_expected_profile_revision(settings, store):
-    vault = provision(settings, store)
-    fake = AdminDevice("actual-local-password")
-    job, fake = execute(settings, store, {"admin_password": {"remediate": False, "after": False}}, fake)
-    assert job["status"] == "needs_review"
-    vault.put("expected-admin", Credential(kind="f5_admin", password="actual-local-password"))
-    job = resume(settings, store, job, fake, "retry")
-    assert job["status"] == "succeeded"
-    assert [c["revision"] for c in job["result"]["admin_password"]["checks"]] == [1, 2]
-    assert not fake.resets
-
-
-def test_read_only_precheck_review_does_not_invent_mutation(settings, store):
-    provision(settings, store)
-    fake = AdminDevice("old")
-    job, fake = execute(settings, store, reboot_options(admin_password={"remediate": False}), fake)
-    assert job["status"] == "needs_review"
-    fake.password = EXPECTED
-    fake.snap["active"]["version"] = "15.1.0"
-    job = resume(settings, store, job, fake, "retry")
-    assert job["status"] == "failed"
-    assert not job["lock_held"] and not fake.resets and not fake.reboots

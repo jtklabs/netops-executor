@@ -205,16 +205,13 @@ def test_admin_password_reset_resynchronizes_pair_before_failover(settings, stor
 
 @pytest.mark.parametrize("accepted", [False, True])
 def test_manual_completion_counts_as_validated_peer_only_after_validation(store, accepted):
-    from netops_executor.execution_models import ManualCompletion
-
     peer = store.submit({"device": "peer"}, "device:peer")
     store.claim("w")
     verified = {"volume": "HD1.2", "version": "17.1.2", "build": "0.0.5"}
     result = {"ha": {"cluster": "ha:x", "self": "/Common/b"}, "boot_verified": verified}
     store.record(peer["id"], "w", "reboot_completed", result={**result, "validation_accepted": accepted})
     store.finish(peer["id"], "w", "recovery_required")
-    store.mark_done(peer["id"], ManualCompletion(operator="jason", reason="advance the wave"))
-    store.resolve(peer["id"], {"worker_stopped": True, "device_inspected": True, "note": "inspected unit"})
+    store.act(peer["id"], "complete", "jason", "advance the wave")
     assert store.get(peer["id"])["status"] == "manually_completed"
     assert store.validated_peer("other", "ha:x", verified, "/Common/b") is accepted
 

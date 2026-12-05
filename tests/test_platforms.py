@@ -74,7 +74,7 @@ def test_network_timeout_is_fenced_and_never_replayed(settings, store, cancel):
 
         def checkpoint():
             if cancel and "hang" in state["commands"]:
-                store.cancel(job["id"])
+                store.act(job["id"], "cancel")
             guard()
 
         runner.guard = checkpoint

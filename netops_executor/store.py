@@ -47,6 +47,11 @@ EMAIL_STATUSES = tuple(status for status in WEBHOOK_STATUSES if status != "needs
 EMAIL_RETRY_SECONDS = 72 * 3600
 # Statuses that can still run or resume, and so still need a job's encrypted secret.
 SECRET_STATUSES = "'queued','running','needs_review'"
+# The three operator actions on a held, running or stuck job, and the status each ends in.
+OPERATOR_OUTCOMES = {"complete": "manually_completed", "fail": "failed", "cancel": "cancelled"}
+SUCCEEDED = ("succeeded", "completed_with_warnings", "manually_completed")
+# A job an operator can still act on; anything else has finished.
+ACTIVE = ("queued", "running", "needs_review", "recovery_required")
 
 
 def default_queue(kind):
@@ -217,6 +222,11 @@ class Store:
                 ON host_key_alerts(endpoint,presented) WHERE state='open'""")
             if "digest" not in {row["name"] for row in db.execute("PRAGMA table_info(job_secrets)")}:
                 db.execute("ALTER TABLE job_secrets ADD COLUMN digest TEXT")
+            # The operator's complete, fail or cancel; a batch closed by one of them.
+            if "outcome" not in {row["name"] for row in db.execute("PRAGMA table_info(controls)")}:
+                db.execute("ALTER TABLE controls ADD COLUMN outcome TEXT")
+            if "closed" not in {row["name"] for row in db.execute("PRAGMA table_info(batches)")}:
+                db.execute("ALTER TABLE batches ADD COLUMN closed TEXT")
             # A job password is needed only while the job can run or resume after a review gate.
             # Purge it on every other status change, whichever process or code path makes it,
             # keeping only the one-way digest that idempotent resubmission compares.
@@ -579,23 +589,24 @@ class Store:
                 detail = (
                     "Waiting for an operator decision"
                     + (f" on {phase.replace('_', ' ')}" if phase else "")
-                    + ". The device stays locked until someone accepts or retries validation."
+                    + ". The device stays locked until an operator manually completes, manually fails "
+                    "or cancels the job."
                 )
                 action = "review"
             elif row["status"] == "recovery_required":
                 detail = (
                     "Needs recovery"
                     + (f": {job['error']}" if job["error"] else "")
-                    + ". The device stays locked until an operator inspects it and releases the recovery "
-                    "reservation."
+                    + ". The device stays locked until an operator inspects it, then manually completes, "
+                    "manually fails or cancels the job."
                 )
-                action = "resolve"
+                action = "recover"
             else:
                 detail = (
                     f"Finished as {row['status'].replace('_', ' ')} but still holds the device lock until it is "
-                    "released."
+                    "released by manually completing or failing it."
                 )
-                action = "resolve"
+                action = "recover"
             held.append(
                 {
                     "device": row["device"],
@@ -909,13 +920,35 @@ class Store:
     def finish(self, job, worker, status, retain_lock=False):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            control = db.execute("SELECT waive FROM controls WHERE job=?", (job,)).fetchone()
-            final_status = "manually_completed" if control and control[0] else status
+            control = db.execute(
+                "SELECT cancel,waive,outcome,operator,reason FROM controls WHERE job=?", (job,)
+            ).fetchone()
+            outcome = control["outcome"] if control else None
+            final_status = status
+            if outcome:
+                if status in ("succeeded", "completed_with_warnings"):
+                    # Finished before it reached a safe point to stop; a cancel keeps the result.
+                    final_status = {"complete": "manually_completed", "fail": "failed"}.get(outcome, status)
+                elif control["cancel"] and not (outcome == "cancel" and status == "recovery_required"):
+                    # Stopped at the operator's request: their outcome. A cancel that left the
+                    # device mid-change stays recovery_required, held until completed or failed.
+                    final_status = OPERATOR_OUTCOMES[outcome]
+            elif control and control["waive"]:
+                final_status = "manually_completed"  # mark-done requested before 0.40.0
             changed = db.execute(
                 "UPDATE jobs SET status=?,updated=? WHERE id=? AND worker=? AND status='running'",
                 (final_status, time.time(), job, worker),
             ).rowcount
-            if changed and status not in ("recovery_required", "needs_review") and not retain_lock:
+            operator_ended = bool(outcome) and final_status != status
+            if changed and outcome and (operator_ended or control["cancel"]):
+                row = db.execute("SELECT result FROM jobs WHERE id=?", (job,)).fetchone()
+                result = json.loads(row["result"])
+                result.setdefault("operator_action", {"action": outcome, "operator": control["operator"]})
+                result["operator_action"].setdefault("reason", control["reason"])
+                db.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), job))
+            if changed and (
+                operator_ended or (status not in ("recovery_required", "needs_review") and not retain_lock)
+            ):
                 db.execute("DELETE FROM locks WHERE job=?", (job,))
                 db.execute("DELETE FROM resources WHERE job=?", (job,))
 
@@ -929,57 +962,87 @@ class Store:
                 )
             ]
 
-    def cancel(self, job):
+    def act(self, job, action, operator=None, reason=None):
+        """Manually complete, manually fail or cancel one job: the only operator actions."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
-            if not row:
-                raise KeyError(job)
-            if row[0] == "queued":
-                held = db.execute("SELECT 1 FROM locks WHERE job=?", (job,)).fetchone()
-                db.execute(
-                    "UPDATE jobs SET status=?,updated=? WHERE id=?",
-                    ("recovery_required" if held else "cancelled", time.time(), job),
-                )
-            elif row[0] == "running":
-                db.execute(
-                    "INSERT INTO controls(job,cancel) VALUES (?,1) ON CONFLICT(job) DO UPDATE SET cancel=1",
-                    (job,),
-                )
-            elif row[0] == "needs_review":
-                db.execute(
-                    "UPDATE jobs SET status='recovery_required',updated=? WHERE id=?", (time.time(), job)
-                )
-            else:
-                raise Conflict("job is not cancellable")
+            self._act(db, job, action, operator, reason)
         return self.get(job)
 
-    def resolve(self, job, resolution):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
-            held = db.execute("SELECT 1 FROM locks WHERE job=?", (job,)).fetchone()
-            if (
-                not row
-                or row["status"] not in ("recovery_required", "failed", "manually_completed")
-                or not held
-            ):
-                raise Conflict("only failed or recovery_required jobs holding a lock can be resolved")
-            db.execute(
-                "UPDATE jobs SET status=?,updated=? WHERE id=?",
-                (
-                    "manually_completed" if row["status"] == "manually_completed" else "resolved",
-                    time.time(),
-                    job,
-                ),
-            )
+    def _act(self, db, job, action, operator, reason):
+        row = db.execute("SELECT status,result FROM jobs WHERE id=?", (job,)).fetchone()
+        if not row:
+            raise KeyError(job)
+        status = row["status"]
+        if status in SUCCEEDED:
+            raise Conflict("job already completed")
+        if action == "cancel" and status not in ACTIVE:
+            raise Conflict("job is not cancellable")
+        if action == "fail" and status == "failed":
+            # Already failed: only let go of anything it still holds.
             db.execute("DELETE FROM locks WHERE job=?", (job,))
             db.execute("DELETE FROM resources WHERE job=?", (job,))
+            return
+        requested = db.execute("SELECT outcome FROM controls WHERE job=?", (job,)).fetchone()
+        if requested and requested["outcome"] == action and status in ("queued", "running"):
+            # Already under way, such as a completed job resuming to finish its steps.
+            return
+        record = {
+            "action": action,
+            "operator": operator,
+            "reason": reason,
+            "status_before": status,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        resume = status == "needs_review" and action == "complete"
+        db.execute(
+            "INSERT INTO controls(job,cancel,outcome,operator,reason) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(job) DO UPDATE SET cancel=excluded.cancel,outcome=excluded.outcome,"
+            "operator=excluded.operator,reason=excluded.reason",
+            (job, 0 if resume else 1, action, operator, reason),
+        )
+        db.execute(
+            "INSERT INTO events(job,time,step,data) VALUES (?,?,?,?)",
+            (job, time.time(), "operator_action", json.dumps(record)),
+        )
+        if status == "running":
+            # The worker stops at its next safe point and finish() applies the outcome.
+            return
+        result = {**json.loads(row["result"]), "operator_action": record}
+        gate = db.execute(
+            "SELECT * FROM gates WHERE job=? AND state='open' ORDER BY revision DESC LIMIT 1", (job,)
+        ).fetchone()
+        if resume and gate:
+            # Accept the findings and let the job finish its remaining steps; any later gate is
+            # accepted the same way (open_gate).
+            self._accept(db, gate, operator, reason)
             db.execute(
-                "INSERT INTO events(job,time,step,data) VALUES (?,?,?,?)",
-                (job, time.time(), "operator_resolution", json.dumps(resolution)),
+                "UPDATE jobs SET status='queued',worker=NULL,heartbeat=NULL,result=?,updated=? WHERE id=?",
+                (json.dumps(result), time.time(), job),
             )
-        return self.get(job)
+            return
+        db.execute("UPDATE gates SET state='closed' WHERE job=? AND state IN ('open','pending')", (job,))
+        db.execute(
+            "UPDATE jobs SET status=?,result=?,updated=? WHERE id=?",
+            (OPERATOR_OUTCOMES[action], json.dumps(result), time.time(), job),
+        )
+        db.execute("DELETE FROM locks WHERE job=?", (job,))
+        db.execute("DELETE FROM resources WHERE job=?", (job,))
+
+    @staticmethod
+    def _accept(db, gate, operator, reason, automatic=False):
+        decision = {
+            "action": "accept",
+            "gate_id": gate["id"],
+            "validation_revision": gate["revision"],
+            "operator": operator,
+            "reason": reason,
+        }
+        if automatic:
+            decision["automatic"] = True
+        db.execute(
+            "UPDATE gates SET state='pending',decision=? WHERE id=?", (json.dumps(decision), gate["id"])
+        )
 
     def append_snmp_rows(self, job, worker, rows, result):
         with self.connect() as db:
@@ -1064,7 +1127,9 @@ class Store:
                         raise Conflict("batch idempotency key has different parameters")
                     return self._batch(db, batch_id)
             batch_id, now = str(uuid.uuid4()), time.time()
-            db.execute("INSERT INTO batches VALUES (?,?,?,?)", (batch_id, payload, key, now))
+            db.execute(
+                "INSERT INTO batches(id,request,key,created) VALUES (?,?,?,?)", (batch_id, payload, key, now)
+            )
             ordinal = 0
             for wave in batch.waves:
                 for member in wave.members:
@@ -1132,29 +1197,66 @@ class Store:
                     "running": sum(j["status"] == "running" for j in members),
                 }
             )
+        closed = json.loads(row["closed"]) if row["closed"] else None
+        if closed:
+            # Jobs it resumed to finish their remaining steps may still be running.
+            busy = any(j["status"] in ("queued", "running") for j in jobs)
+            status = "closing" if busy else OPERATOR_OUTCOMES[closed["action"]]
+        elif done:
+            status = "completed"
+        elif any(
+            j["status"] in ("needs_review", "failed", "recovery_required", "cancelled", "resolved", "expired")
+            for j in jobs
+        ):
+            status = "needs_attention"
+        else:
+            status = "in_progress"
         return {
             "waves": waves,
             "id": batch,
+            "closed": closed,
             "kind": jobs[0]["kind"] if jobs else "upgrade",
             "name": json.loads(row["request"])["name"],
             "notify_email": json.loads(row["request"]).get("notify_email"),
             "start_at": json.loads(row["request"]).get("start_at"),
             "latest_start_at": json.loads(row["request"]).get("latest_start_at"),
-            "status": "completed"
-            if done
-            else (
-                "needs_attention"
-                if any(
-                    j["status"]
-                    in ("needs_review", "failed", "recovery_required", "cancelled", "resolved", "expired")
-                    for j in jobs
-                )
-                else "in_progress"
-            ),
+            "status": status,
             "device_count": len(jobs),
             "jobs": jobs,
             "status_url": "/api/v1/upgrade-batches/" + batch,
         }
+
+    def batch_action(self, batch, action, operator=None, reason=None):
+        """Complete, fail or cancel a whole batch: every held, running or stuck job gets the action,
+        jobs that have not started are cancelled, and the batch closes with that outcome."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT closed FROM batches WHERE id=?", (batch,)).fetchone()
+            if not row:
+                raise KeyError(batch)
+            if row["closed"]:
+                previous = json.loads(row["closed"])["action"]
+                if previous != action:
+                    raise Conflict(f"batch was already closed with {previous}")
+            else:
+                members = db.execute(
+                    "SELECT j.id,j.status,j.started_at FROM jobs j JOIN batch_members m ON m.job=j.id "
+                    "WHERE m.batch=? ORDER BY m.ordinal",
+                    (batch,),
+                ).fetchall()
+                for member in members:
+                    if member["status"] not in ACTIVE:
+                        continue
+                    started = member["status"] != "queued" or member["started_at"] is not None
+                    self._act(db, member["id"], action if started else "cancel", operator, reason)
+                closed = {
+                    "action": action,
+                    "operator": operator,
+                    "reason": reason,
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+                db.execute("UPDATE batches SET closed=? WHERE id=?", (json.dumps(closed), batch))
+        return self.batch(batch)
 
     def batch(self, batch):
         with self.connect() as db:
@@ -1176,38 +1278,37 @@ class Store:
                 "INSERT INTO controls(job,continuation) VALUES (?,?) ON CONFLICT(job) DO UPDATE SET continuation=excluded.continuation",
                 (job, phase),
             )
-            db.execute(
-                "UPDATE jobs SET status='needs_review',result=?,updated=? WHERE id=?",
-                (json.dumps(result), time.time(), job),
-            )
+            control = db.execute(
+                "SELECT outcome,operator,reason FROM controls WHERE job=?", (job,)
+            ).fetchone()
+            if control and control["outcome"] == "complete":
+                # Manually completed at an earlier gate: accept this one too and keep going.
+                self._accept(
+                    db,
+                    {"id": gate, "revision": revision},
+                    control["operator"],
+                    control["reason"],
+                    automatic=True,
+                )
+                db.execute(
+                    "UPDATE jobs SET status='queued',worker=NULL,heartbeat=NULL,result=?,updated=? WHERE id=?",
+                    (json.dumps(result), time.time(), job),
+                )
+                db.execute(
+                    "INSERT INTO events(job,time,step,data) VALUES (?,?,?,?)",
+                    (
+                        job,
+                        time.time(),
+                        "validation_gate_accepted",
+                        json.dumps({"phase": phase, "automatic": True}),
+                    ),
+                )
+            else:
+                db.execute(
+                    "UPDATE jobs SET status='needs_review',result=?,updated=? WHERE id=?",
+                    (json.dumps(result), time.time(), job),
+                )
         raise NeedsReview()
-
-    def decide(self, job, decision, key=None):
-        # Decisions recorded before queues existed stay idempotent: omit an unset queue.
-        payload = decision.model_dump_json(exclude={"queue"} if decision.queue is None else None)
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            gate = db.execute("SELECT * FROM gates WHERE id=? AND job=?", (decision.gate_id, job)).fetchone()
-            if not gate or gate["revision"] != decision.validation_revision:
-                raise Conflict("validation gate/revision does not match")
-            if gate["decision"] == payload and gate["state"] in ("pending", "applied"):
-                return {"gate_id": gate["id"], "state": gate["state"]}
-            status = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()[0]
-            if gate["state"] != "open" or status != "needs_review":
-                raise Conflict("validation gate is not open")
-            if key and db.execute("SELECT 1 FROM gates WHERE decision_key=?", (key,)).fetchone():
-                raise Conflict("decision key already used")
-            db.execute(
-                "UPDATE gates SET state='pending',decision=?,decision_key=? WHERE id=?",
-                (payload, key, gate["id"]),
-            )
-            db.execute(
-                # updated marks when the resumed job became claimable again (queue wait metrics).
-                "UPDATE jobs SET status='queued',worker=NULL,heartbeat=NULL,queue=coalesce(?,queue),"
-                "updated=? WHERE id=?",
-                (decision.queue, time.time(), job),
-            )
-        return {"gate_id": decision.gate_id, "state": "pending"}
 
     def apply_decision(self, job, worker):
         with self.connect() as db:
@@ -1220,28 +1321,6 @@ class Store:
                 return None
             db.execute("UPDATE gates SET state='applied' WHERE id=?", (gate["id"],))
             return {**dict(gate), "decision": json.loads(gate["decision"])}
-
-    def mark_done(self, job, request):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE id=?", (job,)).fetchone()
-            if not row:
-                raise KeyError(job)
-            if row[0] in ("succeeded", "completed_with_warnings", "manually_completed"):
-                return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone())
-            db.execute(
-                "INSERT INTO controls(job,cancel,waive,operator,reason) VALUES (?,1,1,?,?) ON CONFLICT(job) DO UPDATE SET cancel=1,waive=1,operator=excluded.operator,reason=excluded.reason",
-                (job, request.operator, request.reason),
-            )
-            if row[0] != "running":
-                db.execute(
-                    "UPDATE jobs SET status='manually_completed',updated=? WHERE id=?", (time.time(), job)
-                )
-            db.execute(
-                "INSERT INTO events(job,time,step,data) VALUES (?,?,?,?)",
-                (job, time.time(), "manual_completion_requested", request.model_dump_json()),
-            )
-        return self.get(job)
 
     def validated_peer(self, current, cluster, active, peer_name):
         with self.connect() as db:

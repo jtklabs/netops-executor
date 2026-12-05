@@ -344,9 +344,3 @@ class RollbackRequest(ScheduledRequest):
     worker_stopped: bool = False
     reboot_timeout: int = Field(default=900, ge=60, le=7200)
     validation_timeout: int = Field(default=600, ge=0, le=86400)
-
-
-class RecoveryResolution(Model):
-    worker_stopped: Literal[True]
-    device_inspected: Literal[True]
-    note: str = Field(min_length=10, max_length=1000)

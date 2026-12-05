@@ -90,6 +90,7 @@ const LABELS = {
   resolved: "Resolved",
   manually_completed: "Manually completed",
 };
+let selectedBatch = null;
 let refreshAgain = false,
   searchTimer = null;
 const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "");
@@ -172,8 +173,8 @@ function renderActivity(activity) {
       "button",
       h.action === "review"
         ? "Review and decide"
-        : h.action === "resolve"
-          ? "Inspect and release"
+        : h.action === "recover"
+          ? "Inspect and act"
           : "Open job",
     );
     open.type = "button";
@@ -251,11 +252,14 @@ async function refresh() {
       button.textContent = `${batch.name} · ${batch.status} · ${batch.device_count} devices`;
       button.onclick = async () => {
         try {
-          $("batch-report").textContent = JSON.stringify(
-            await api("upgrade-batches/" + batch.id),
-            null,
-            2,
-          );
+          const current = await api("upgrade-batches/" + batch.id);
+          selectedBatch = batch.id;
+          const closed = ["manually_completed", "failed", "cancelled", "closing", "completed"];
+          $("batch-controls").hidden = false;
+          $("batch-summary").textContent = `${current.name} · ${current.status}`;
+          for (const action of ["complete", "fail", "cancel"])
+            $("batch-" + action).disabled = closed.includes(current.status);
+          $("batch-report").textContent = JSON.stringify(current, null, 2);
         } catch (e) {
           message(e.message, true);
         }
@@ -294,23 +298,16 @@ async function select(id) {
     " · " +
     j.id +
     (j.result.error ? " · " + j.result.error : "");
-  $("cancel").disabled = !["queued", "running", "needs_review"].includes(
-    j.status,
-  );
+  const active = ["queued", "running", "needs_review", "recovery_required"];
+  const finished = ["succeeded", "completed_with_warnings", "manually_completed"];
   const gate = j.validation_gates?.findLast((g) => g.state === "open");
-  $("gate-summary").textContent = gate
-    ? `Waiting for ${gate.phase} · revision ${gate.revision}`
-    : "No validation decision is pending.";
-  $("accept-validation").disabled = $("retry-validation").disabled =
-    !gate || j.status !== "needs_review";
-  $("mark-done").disabled = [
-    "succeeded",
-    "completed_with_warnings",
-    "manually_completed",
-  ].includes(j.status);
-  $("resolve").disabled =
-    !j.lock_held ||
-    !["recovery_required", "failed", "manually_completed"].includes(j.status);
+  $("gate-summary").textContent =
+    gate && j.status === "needs_review"
+      ? `Held at ${gate.phase}. Manually complete accepts the findings and finishes the remaining steps.`
+      : "";
+  $("complete").disabled = finished.includes(j.status);
+  $("fail").disabled = finished.includes(j.status) || (j.status === "failed" && !j.lock_held);
+  $("cancel").disabled = !active.includes(j.status);
   $("credential-summary").textContent =
     `Credentials used: ${(j.credential_summary?.profiles_used || []).join(", ") || "none recorded"}${j.credential_summary?.multiple_profiles_used ? " · Multiple profiles were used; inspect the credential audit in the report." : ""}`;
   $("rollback").disabled =
@@ -421,14 +418,6 @@ $("new-job").onsubmit = async (e) => {
   }
 };
 $("refresh").onclick = refresh;
-$("cancel").onclick = async () => {
-  try {
-    await api("jobs/" + selected + "/cancel", "POST", {});
-    await refresh();
-  } catch (e) {
-    message(e.message, true);
-  }
-};
 $("rollback").onclick = async () => {
   if (
     !confirm("Reboot this device to the original volume recorded by this job?")
@@ -749,66 +738,45 @@ $("json-submit").onsubmit = async (e) => {
     button.disabled = false;
   }
 };
-async function decision(action) {
-  if (!$("operator-controls").reportValidity()) return;
+// The three operator actions, for the selected job or batch. Complete and fail need an
+// operator and a reason; cancel takes them when given.
+const ACTION_LABELS = {
+  complete: "Manually complete",
+  fail: "Manually fail",
+  cancel: "Cancel",
+};
+function actionBody(action, operator, reason) {
+  const body = {};
+  if (operator.value) body.operator = operator.value;
+  if (reason.value) body.reason = reason.value;
+  if (action !== "cancel" && (!body.operator || (body.reason || "").length < 5)) {
+    throw new Error(ACTION_LABELS[action] + " needs an operator and a reason of at least 5 characters.");
+  }
+  return body;
+}
+async function act(path, action, operator, reason, what) {
   try {
-    const gate = selectedJob.validation_gates.findLast(
-      (g) => g.state === "open",
-    );
-    await api(
-      "jobs/" + selected + "/validation-decisions",
-      "POST",
-      {
-        action,
-        gate_id: gate.id,
-        validation_revision: gate.revision,
-        operator: $("operator").value,
-        reason: $("reason").value,
-      },
-      gate.id + "-" + action,
-    );
-    message("Decision saved; a worker will apply it.");
+    const body = actionBody(action, operator, reason);
+    if (!confirm(`${ACTION_LABELS[action]} ${what}?`)) return;
+    await api(path + "/" + action, "POST", body);
+    message(ACTION_LABELS[action] + " recorded.");
     await refresh();
   } catch (e) {
     message(e.message, true);
   }
 }
-$("accept-validation").onclick = () => decision("accept");
-$("retry-validation").onclick = () => decision("retry");
-$("mark-done").onclick = async () => {
-  if (!$("operator-controls").reportValidity()) return;
-  try {
-    await api("jobs/" + selected + "/mark-done", "POST", {
-      operator: $("operator").value,
-      reason: $("reason").value,
-    });
-    message(
-      "Completion recorded. A running worker must acknowledge cancellation; unresolved reservations remain held.",
+for (const action of ["complete", "fail", "cancel"]) {
+  $(action).onclick = () =>
+    act("jobs/" + selected, action, $("operator"), $("reason"), "this job");
+  $("batch-" + action).onclick = () =>
+    act(
+      "upgrade-batches/" + selectedBatch,
+      action,
+      $("batch-operator"),
+      $("batch-reason"),
+      "every unfinished job in this batch",
     );
-    await refresh();
-  } catch (e) {
-    message(e.message, true);
-  }
-};
-$("resolve").onclick = async () => {
-  if (!$("operator-controls").reportValidity()) return;
-  if (!$("worker-stopped").checked) {
-    message(
-      "Confirm the worker is stopped and the device inspected before releasing recovery.",
-      true,
-    );
-    return;
-  }
-  try {
-    await api("jobs/" + selected + "/resolve", "POST", {
-      worker_stopped: true,
-      device_inspected: true,
-      note: $("operator").value + ": " + $("reason").value,
-    });
-    await refresh();
-  } catch (e) {
-    message(e.message, true);
-  }
-};
+}
+$("batch-controls").onsubmit = (e) => e.preventDefault();
 
 $("operator-controls").onsubmit = (e) => e.preventDefault();

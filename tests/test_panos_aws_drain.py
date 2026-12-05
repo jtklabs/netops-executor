@@ -322,7 +322,7 @@ def test_credentials_that_expire_before_the_firewall_is_back_are_refused(setting
     assert aws.credentials[-1]["expiration"] == later and aws.writes
 
 
-def test_an_unvalidated_upgrade_stays_drained_until_it_validates(settings, store, panorama, aws, api):
+def test_an_unvalidated_upgrade_stays_drained_until_manually_completed(settings, store, panorama, aws, api):
     aws.fw.bgp_after_upgrade = "Idle"
     submit(api)
     job = work(settings, store, aws=aws)
@@ -330,9 +330,9 @@ def test_an_unvalidated_upgrade_stays_drained_until_it_validates(settings, store
     assert [w[0] for w in aws.writes] == ["deregister", "deregister"]
     assert aws.state(GWLB_GROUP, INSTANCE, 6081) == "draining"
     aws.fw.bgp_after_upgrade = None
-    decide(store, job, "retry")
+    decide(store, job)
     job = work(settings, store, aws=aws)  # the credentials are kept while a job can resume
-    assert job["status"] == "succeeded", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert aws.state(GWLB_GROUP, INSTANCE, 6081) == "healthy"
 
 
@@ -430,7 +430,7 @@ class CancelDuringDrain(Clock):
 
     def sleep(self, seconds):
         if self.aws.writes and self.aws.writes[-1][0] == "deregister":
-            self.store.cancel(self.job_id)
+            self.store.act(self.job_id, "cancel")
         super().sleep(seconds)
 
 

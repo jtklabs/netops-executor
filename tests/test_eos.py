@@ -10,7 +10,6 @@ from netops_executor.api import create_app
 from netops_executor.eos import Eos, flash_free, flash_size, image_name, normalized
 from netops_executor.eos_engine import EosRunner, compare
 from netops_executor.eos_models import EosBatch, EosUpgradeRequest, EosValidationPolicy
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.ssh import DeviceError
 
 TARGET, IMAGE = "4.32.2F", "EOS-4.32.2F.swi"
@@ -229,17 +228,9 @@ def test_unrestored_bgp_opens_gate_and_accept_continues_without_reinstall(settin
     gate = job["validation_gates"][-1]
     assert gate["phase"] == "validate_traffic"
     assert "bgp_peers not restored: default|10.0.0.3" in gate["findings"]["critical"]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="Peer is in maintenance",
-        ),
-    )
+    store.act(job["id"], "complete", "jason", "Peer is in maintenance")
     job = work(settings, store, switch)
-    assert job["status"] == "completed_with_warnings", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert switch.calls.count("install " + IMAGE) == 1
 
 

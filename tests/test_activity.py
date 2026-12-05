@@ -59,7 +59,7 @@ def test_a_held_job_lists_the_queued_jobs_it_blocks(settings, store, api):
     # Needing attention first: recovery, then review, then running.
     assert [h["state"] for h in board["held"]] == ["recovery_required", "needs_review", "running"]
     recovery, decision, run = board["held"]
-    assert recovery["device"] == "fw1" and recovery["action"] == "resolve"
+    assert recovery["device"] == "fw1" and recovery["action"] == "recover"
     assert "PAN-OS commit was not confirmed" in recovery["detail"] and "stays locked" in recovery["detail"]
     assert recovery["holds"] == ["device:fw1"]
     assert [q["id"] for q in recovery["blocking"]] == [blocked["id"]]
@@ -72,9 +72,7 @@ def test_a_held_job_lists_the_queued_jobs_it_blocks(settings, store, api):
     assert next(q for q in board["queued"] if q["id"] == ready["id"])["waiting"]["detail"].startswith("Ready")
 
     # Releasing the hold lets the blocked job run.
-    store.resolve(
-        stuck["id"], {"operator": "ops", "reason": "inspected, commit confirmed", "worker_stopped": True}
-    )
+    store.act(stuck["id"], "fail", "ops", "inspected, commit confirmed")
     board = api.get("/api/v1/activity").json()
     assert all(h["job"]["id"] != stuck["id"] for h in board["held"])
     assert next(q for q in board["queued"] if q["id"] == blocked["id"])["waiting"]["reason"] == "worker"

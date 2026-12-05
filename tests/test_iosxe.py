@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 from netops_executor.api import create_app
 from netops_executor.config import Device
 from netops_executor.eos_engine import compare as compare_traffic
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.iosxe import (
     InstallRefused,
     Iosxe,
@@ -374,17 +373,9 @@ def test_removed_lines_marked_critical_open_a_gate_and_accept_continues(settings
     gate = job["validation_gates"][-1]
     assert gate["phase"] == "validate_system"
     assert "1 configuration line(s) removed" in gate["findings"]["critical"][0]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="Expected in 17.12",
-        ),
-    )
+    store.act(job["id"], "complete", "jason", "Expected in 17.12")
     job = work(settings, store, switch)
-    assert job["status"] == "completed_with_warnings", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert switch.calls.count("install " + IMAGE) == 1
 
 

@@ -82,11 +82,9 @@ it blocks; the job list can be filtered by IP, device or job ID, and by status.
 | GET | `/api/v1/jobs/{id}/events?after=0&limit=500` | Ordered events; advance cursor to last `seq` |
 | GET | `/api/v1/jobs/{id}/backup` | Download completed UCS backup (or the first PAN-OS config backup) |
 | GET | `/api/v1/jobs/{id}/artifacts/{name}` | Download a saved PAN-OS running config or tech support file |
-| POST | `/api/v1/jobs/{id}/cancel` | Durable cancellation request |
-| POST | `/api/v1/jobs/{id}/validation-decisions` | Accept/retry a particular validation gate |
-| POST | `/api/v1/jobs/{id}/mark-done` | Manually complete an item for the wave barrier |
+| POST | `/api/v1/jobs/{id}/complete`, `/fail` or `/cancel` | Manually complete, manually fail or cancel a job ([operator actions](#operator-actions)) |
+| POST | `/api/v1/upgrade-batches/{id}/complete`, `/fail` or `/cancel` | The same for a whole batch |
 | POST | `/api/v1/jobs/{id}/rollback` | Reboot to the original recorded volume |
-| POST | `/api/v1/jobs/{id}/resolve` | Release an inspected recovery reservation |
 | GET | `/api/v1/credentials` | Credential metadata only |
 | PUT | `/api/v1/credentials/{profile}` | Idempotent full replacement/upsert (SSH, SNMP v1/v2c/v3, HTTP, UCS, F5 admin) |
 | POST | `/api/v1/credentials/rotate` | Re-encrypt records using the first key in the keyring |
@@ -97,18 +95,20 @@ Job creation returns HTTP `202` with an `id`, `kind`, `status`, normalized
 job IDs, wave progress and item statuses. No synchronous device work occurs in
 API handlers.
 
-Use a durable, unique `Idempotency-Key` for each submission, batch, rollback or
-validation decision. Reuse the **same key and body** after a lost API response.
+Use a durable, unique `Idempotency-Key` for each submission, batch or rollback. Reuse the **same key and body** after a lost API response.
 A conflicting reuse returns `409`. Invalid input is `422`, missing resources
 `404`, and invalid authentication `401`. Validation errors exclude submitted
 values so malformed credential requests do not echo passwords.
 
 Terminal job states are `succeeded`, `completed_with_warnings`, `failed`,
-`cancelled`, `expired`, `recovery_required`, `resolved` and `manually_completed`.
-`needs_review` waits for an operator decision; it is not completion.
-`queued` and `running` need continued polling. A terminal state may still hold
-reservations: inspect `lock_held`. Batch `needs_attention` requires action on its
-items; `completed` means every item passed its wave barrier.
+`cancelled`, `expired`, `recovery_required` and `manually_completed` (`resolved`
+only on jobs released before 0.40.0). `needs_review` waits at a validation gate
+for an operator action; it is not completion. `queued` and `running` need continued
+polling. `recovery_required` and `needs_review` hold the device: inspect
+`lock_held`. Batch `needs_attention` requires action on its items; `completed`
+means every item passed its wave barrier. A batch an operator closed reports
+`manually_completed`, `failed` or `cancelled` (`closing` while a job it resumed
+finishes).
 
 ## Job start windows
 
@@ -180,7 +180,7 @@ the batch window: the effective earliest start is the later time and the
 effective deadline is the earlier time. Empty intersections are rejected.
 The normal wave barriers, concurrency limits and HA reservations still apply.
 An expired item makes the batch `needs_attention` and blocks later waves until
-that item is explicitly marked done; expiry never silently counts as success.
+that item is manually completed; expiry never silently counts as success.
 
 Swagger includes the fields on each submission schema. The CLI `plan`, `submit`
 and `rollback` commands accept `--start-at` and `--latest-start-at`; JSON requests
@@ -264,8 +264,8 @@ worker or API call makes it:
 
 | Event | Sent when the job becomes |
 | --- | --- |
-| `job.finished` | `succeeded`, `completed_with_warnings`, `failed`, `cancelled`, `expired`, `recovery_required`, `resolved` or `manually_completed` |
-| `job.needs_review` | `needs_review` (an upgrade waiting for a validation decision) |
+| `job.finished` | `succeeded`, `completed_with_warnings`, `failed`, `cancelled`, `expired`, `recovery_required` or `manually_completed` |
+| `job.needs_review` | `needs_review` (an upgrade waiting at a validation gate for an operator action) |
 
 ```json
 {
@@ -280,7 +280,7 @@ worker or API call makes it:
 
 `job` is the same record as `GET /api/v1/jobs/{id}`, read when the webhook is sent;
 `status` is the status that queued it. If the job has moved on since (for example
-`recovery_required` then `resolved`), `job` shows the newer state and a later delivery
+`recovery_required` then `failed` by an operator), `job` shows the newer state and a later delivery
 follows. SNMP walks add `snmp_results`, the first `NETOPS_WEBHOOK_MAX_ROWS` rows
 (default 10,000; 0 sends none) in the same shape as the results endpoint. When
 `has_more` is true, read the rest with `?after=<next_cursor>`.
@@ -331,7 +331,7 @@ the remote emails an HTML report (with a plain-text part) when the work finishes
 
 | Request | Report |
 | --- | --- |
-| A job | One report when the job becomes `succeeded`, `completed_with_warnings`, `failed`, `cancelled`, `expired`, `recovery_required`, `resolved` or `manually_completed`. A later status, such as `resolved` after `recovery_required`, sends another. `needs_review` sends none. |
+| A job | One report when the job becomes `succeeded`, `completed_with_warnings`, `failed`, `cancelled`, `expired`, `recovery_required` or `manually_completed`. A later status, such as `failed` after `recovery_required`, sends another. `needs_review` sends none. |
 | A batch (`notify_email` at the top level) | One report for the whole batch when every device has passed, or when nothing more can run: no device is running or waiting for review, and every device left waits behind an earlier wave that did not pass. If an operator then moves the batch on, a new report follows when it settles again. |
 | Batch `defaults` or `overrides` | Each of those devices also gets its own job report. |
 
@@ -712,11 +712,10 @@ and hashes are excluded from results and events. A successful reset has
 `remediated:true`. A reset attempt that cannot be verified never reports
 `remediated:true`.
 
-The existing validation-decision endpoint handles gates named
-`admin_password_before` and `admin_password_after`. `retry` rechecks the password
-and may remediate; `accept` records a manual waiver. A post-upgrade retry does not
-repeat install, reboot, restoration or sync. A manually accepted mismatch remains
-visible in the report and completes with warnings. This verifies the configured
+Gates are named `admin_password_before` and `admin_password_after`. Manually
+completing the job accepts the mismatch and finishes the remaining steps without
+repeating install, reboot, restoration or sync; the mismatch remains visible in the
+report and the job ends `manually_completed`. This verifies the configured
 local password; lockout, expiry and GUI/SSH login availability are separate checks.
 
 F5 command reference: [auth user](https://clouddocs.f5.com/cli/tmsh-reference/latest/modules/auth/auth_user.html).
@@ -815,43 +814,69 @@ and one entry per object whose state differs:
 counts are not states and never appear. The `ltm_report` job event carries the
 number of changes per category.
 
-A waiting job exposes a gate with `id`, `revision`, `phase` and `findings`. Send:
+A waiting job exposes a gate with `id`, `revision`, `phase` and `findings`, and
+ends `needs_review` until an operator acts on it.
+
+### Operator actions
+
+Every job an operator needs to step in on (queued, running, held at a validation
+gate, or in `recovery_required`) takes the same three actions, and nothing else:
 
 ```http
-POST /api/v1/jobs/JOB_ID/validation-decisions
-Idempotency-Key: change123-accept-gate1
+POST /api/v1/jobs/JOB_ID/complete
+POST /api/v1/jobs/JOB_ID/fail
 Content-Type: application/json
 
-{"action":"accept","gate_id":"GATE_UUID","validation_revision":1,"operator":"jason","reason":"Validated application traffic manually"}
+{"operator":"jason","reason":"Validated application traffic manually"}
+
+POST /api/v1/jobs/JOB_ID/cancel        (body optional)
 ```
 
-`retry` runs that validation again. `accept` records the waiver and continues with
-the remaining restoration/traffic/sync steps. It does **not** reinstall or reboot.
-The decision transitions `pending` → `applied`, with stale revisions rejected.
-The audit retains the findings and operator reason; acceptance is not a fake pass.
+| Action | Held at a validation gate | Running | Queued or in recovery |
+| --- | --- | --- | --- |
+| **Manually complete** | Accepts the findings and finishes the remaining steps (restore traffic, save the configuration, sync); any later gate is accepted the same way. Never reinstalls or reboots. Ends `manually_completed`. | Stops at the next safe point; ends `manually_completed`. | Ends `manually_completed` now. |
+| **Manually fail** | Ends `failed` now; the device is left as it is (traffic stays drained). | Stops at the next safe point; ends `failed`. | Ends `failed` now. |
+| **Cancel** | Ends `cancelled` now; the device is left as it is. | Stops at the next safe point; ends `cancelled`, or stays `recovery_required` and held if stopping left the device mid-change (after a reboot, say): then complete or fail it. | Ends `cancelled` now. |
 
-`POST /jobs/{id}/mark-done` takes `{"operator":"jason","reason":"..."}`.
-It advances the wave barrier for a stopped item but **retains unresolved
-reservations**. For a running item it requests cancellation first; the worker
-must acknowledge before status becomes `manually_completed`. Unrelated devices
-may continue, but its HA peer stays blocked until recovery is reconciled.
+Every action except that held cancel releases the device and its HA reservations, records
+`result.operator_action` (`action`, `operator`, `reason`, `status_before`, `at`) and
+an `operator_action` event, and sends the job's webhook and email report.
+`complete` also closes out a `failed`, `cancelled` or `expired` job so its batch wave
+can continue. A job that already succeeded refuses all three (`409`), and `cancel`
+refuses a job that has already finished. Repeating the action that is already under
+way changes nothing. The audit keeps the findings and the reason; manual completion
+is not a fake pass.
 
-`POST /jobs/{id}/cancel` cancels queued jobs immediately. Running workers observe
-safe checkpoints: transfers can stop; install/cpcfg must finish; drains restore
-before reboot; a requested reboot must reconnect/verify first. Cancellation after
-reboot retains recovery for inspection. Killing a worker never means a remote
-command stopped. Missing heartbeats fence SSH/HTTP/F5 jobs as `recovery_required`;
-there is no automatic replay. `SIGTERM` gracefully finishes the current job.
+Running workers stop only at safe checkpoints: transfers can stop; install/cpcfg
+must finish; drains restore before reboot; a requested reboot must reconnect and
+verify first. A validated upgrade in its stabilization hold keeps its result when
+cancelled. Killing a worker never means a remote command stopped. Missing heartbeats
+fence SSH/HTTP/F5 jobs as `recovery_required`; there is no automatic replay.
+`SIGTERM` gracefully finishes the current job.
 
-To release recovery, stop the owning worker, inspect any in-flight device commands,
-boot state and saved drain state, then send:
+Before acting on a `recovery_required` job, stop the owning worker and inspect any
+in-flight device commands, boot state and saved drain state: the action records
+your reason, it does not check the device.
 
-```json
-{"worker_stopped":true,"device_inspected":true,"note":"Worker stopped; device and address states reconciled"}
+The same three actions close a whole batch:
+
+```http
+POST /api/v1/upgrade-batches/BATCH_ID/complete    {"operator":"jason","reason":"..."}
+POST /api/v1/upgrade-batches/BATCH_ID/fail        {"operator":"jason","reason":"..."}
+POST /api/v1/upgrade-batches/BATCH_ID/cancel      (body optional)
 ```
 
-Use `/jobs/{id}/resolve`. These are operator attestations, not remotely proven
-facts. Resolving a manually completed item preserves its wave completion status.
+Every job in the batch that has started and not finished (running, held at a gate,
+in recovery, or queued again after starting) gets the action; jobs that have not
+started are cancelled and never run; finished jobs are left as they are. The batch
+records `closed` (`action`, `operator`, `reason`, `at`) and reports `closing` while a
+job it resumed or is stopping finishes, then `manually_completed`, `failed` or
+`cancelled`. Repeating the same batch action is harmless; a different one is refused
+(`409`). The console's job and batch panels have the same three buttons.
+
+Releases before 0.40.0 had `validation-decisions` (accept or retry), `mark-done`
+and `resolve`. They are gone: use `complete` for accept or mark-done, `fail` or
+`complete` for resolve, and a new job instead of retry.
 
 Every reboot job then proves the upgraded ASM is inspecting traffic: it needs one
 ASM request logged after the verified reboot, by the unit's own clock. It runs after
@@ -1155,10 +1180,8 @@ suspended for inspection.
 
 Review gates are named after the step (`handoff:<serial>`,
 `validate_system:<serial>`, `validate_traffic:<serial>`, `validate_final`,
-`validate_current`) and use the existing validation-decision endpoint. `retry`
-samples again; for a handoff gate it returns the failed-back member to service and
-hands off again. `accept` records the waiver and continues. A decision resumes
-after the completed steps and never repeats a backup, transfer, install or reboot.
+`validate_current`). Manually completing the job accepts the findings and resumes
+after the completed steps; it never repeats a backup, transfer, install or reboot.
 
 Failures before any install, and installs the firewall reports as failed, end as
 `failed` and release the reservations: suspended members return to service and
@@ -1169,7 +1192,7 @@ member that failed validation is left suspended so its peer keeps carrying traff
 failure while waiting for the new boot leaves whatever HA state the member booted
 into. Inspect the
 firewalls, make them functional and restore preemption manually if appropriate,
-then resolve the job. Cancellation during prechecks, backups or staging is clean.
+then manually complete or fail the job. Cancellation during prechecks, backups or staging is clean.
 An install is never interrupted; cancellation is honored after it finishes. Results
 contain per-member `members` (role, source, software, install, boot, validation),
 `upgrade_plan`, `completed_steps`, `preemption`, `artifacts`, `pre_validation`,
@@ -1219,8 +1242,8 @@ and ARP thresholds are skipped while drained. Next it re-enables only the addres
 disabled, saves the F5 configuration, reads the states back, and runs
 `validate_restored` with all thresholds. A failure before the install restores the F5.
 An upgraded firewall that has not passed validation leaves the F5 drained, so no
-traffic reaches it, and ends `recovery_required` or at a review gate; accepting or
-retrying the gate continues to the restore. `result.f5_drain` records the original
+traffic reaches it, and ends `recovery_required` or at a review gate; manually
+completing the job at the gate continues to the restore. `result.f5_drain` records the original
 address states, changed addresses, connection counts, threshold, timeout and restore.
 HA pairs move traffic with failover instead, so `f5_drain` is refused for them.
 
@@ -1257,7 +1280,7 @@ accepted. They are encrypted with `config/credentials.key` apart from the job's 
 request, the same way as rotation passwords, so the job endpoints need that key file
 (409 without it). They are never stored with the request, never returned, and are
 erased as soon as the job can no longer run or resume. A job at a review gate keeps
-them so a retry can finish the restore. For a batch, send `aws_credentials` once at
+them so a manual complete can finish the restore. For a batch, send `aws_credentials` once at
 the top level, never in `defaults` or `overrides` (refused): each firewall's job gets
 its own encrypted copy. `POST /api/v1/panos/plan` needs no credentials, and neither
 does a `stage_only` preload, which drains nothing.
@@ -1324,8 +1347,8 @@ Sequence:
 
 On a failure or cancel before the install, the targets are registered again and the
 job ends `failed` or `cancelled`. An upgraded firewall that has not passed validation
-stays drained and ends `recovery_required` or at a review gate; accepting or retrying
-the gate continues to the restore.
+stays drained and ends `recovery_required` or at a review gate; manually completing
+the job at the gate continues to the restore.
 
 `result.aws_drain` records the following:
 
@@ -2325,8 +2348,8 @@ Ethernet interface states. Configuration changes (including firmware migrations)
 and lost Ethernet links are warnings by default. Set `restore_interfaces: true`
 to require previously up links, or `noncritical_differences: require_review` to
 review differences. Validation is bounded by `validation_timeout` (600 seconds).
-Use the existing validation decision endpoint to accept or retry a gate; completed
-flash steps are not repeated. These checks do not prove serial-console access,
+Manually complete the job to accept a gate's findings; completed flash steps are
+not repeated. These checks do not prove serial-console access,
 cellular connectivity, Lighthouse enrollment or end-to-end reachability; check
 those from the controller with separate SSH/SNMP jobs when required.
 
@@ -3136,7 +3159,7 @@ can run device jobs or change credentials. The API token still works for existin
 scrapers. Finished jobs are folded into running totals, so a scrape reads only
 unfinished and newly finished jobs, however long the history; counters stay
 monotonic. A job resumed after a review gate counts its queue wait from the
-decision, and jobs held by an earlier batch wave are not counted as due. Set `NETOPS_POLLER_INSTANCE` to the
+operator's complete, and jobs held by an earlier batch wave are not counted as due. Set `NETOPS_POLLER_INSTANCE` to the
 collecting instance name, such as `checkmk-us`. Prometheus also supplies its
 normal `instance` target label.
 
@@ -3167,9 +3190,9 @@ collects samples.
 | `netops_executor_build_info` | API release and configured poller identity |
 
 Results distinguish `pass`, `warning`, `fail`, `cancelled`, `expired`,
-`manual`, and `resolved`. A job entering recovery is counted as a failure at
-that time. Its later operator resolution keeps that original completion result.
-A manually waived completion is counted as manual. Jobs cancelled or expired
+`manual`, and `resolved` (releases before 0.40.0). A job entering recovery is
+counted as a failure at that time; a later operator action keeps that original
+completion result. A manually completed job is counted as manual. Jobs cancelled or expired
 before starting have completion counts and no runtime observation.
 
 The observations live in the existing SQLite database, so counters survive API
@@ -3311,13 +3334,11 @@ netops-executor request --kind fortigate-batch --file fortigate-batch.json --ide
 netops-executor credential-put ssh-local --file -       # JSON from stdin
 netops-executor job JOB_UUID
 netops-executor batch BATCH_UUID
+netops-executor complete JOB_UUID --operator jason --reason 'Application traffic verified'
+netops-executor fail JOB_UUID --operator jason --reason 'Device inspected; left on old image'
 netops-executor cancel JOB_UUID
-netops-executor validation JOB_UUID --action accept --gate-id GATE_UUID --revision 1 \
-  --operator jason --reason 'Application traffic verified'
-netops-executor mark-done JOB_UUID --operator jason --reason 'Handled manually'
+netops-executor cancel BATCH_UUID --batch --operator jason --reason 'Window closed'
 netops-executor rollback JOB_UUID --idempotency-key change123-rollback
-netops-executor resolve JOB_UUID --worker-stopped --device-inspected \
-  --note 'Worker stopped; boot and address state reconciled'
 ```
 
 Use `request --file -` for stdin. Flat upgrade options have named CLI flags;

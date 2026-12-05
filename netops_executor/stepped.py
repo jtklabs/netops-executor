@@ -1,7 +1,7 @@
 """Resumable named steps, progress reporting and bounded validation shared by upgrade runners.
 
-A step runs once; review gates pause a job and a decision resumes it after the completed
-steps. Every disruptive write is recorded before it is sent and never replayed.
+A step runs once; review gates pause a job and an operator's manual complete resumes it after
+the completed steps. Every disruptive write is recorded before it is sent and never replayed.
 """
 
 import math

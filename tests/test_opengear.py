@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 
 from netops_executor.api import create_app
 from netops_executor.config import Device
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.opengear import Opengear, parse_version, version_key
 from netops_executor.opengear_engine import OpengearRunner
 from netops_executor.opengear_models import OpengearBatch, OpengearUpgradeRequest
@@ -207,8 +206,7 @@ def test_minor_post_differences_warn_and_finish(settings, store, image_file):
     assert {f["category"] for f in job["result"]["validation_differences"]} == {"config", "interfaces"}
 
 
-@pytest.mark.parametrize("action", ["accept", "retry"])
-def test_review_continuation_never_reflashes(settings, store, image_file, action):
+def test_review_continuation_never_reflashes(settings, store, image_file):
     console = Console()
     console.after = {"interfaces": {"eth0": "up", "eth1": "down"}}
     job = run(
@@ -220,21 +218,9 @@ def test_review_continuation_never_reflashes(settings, store, image_file, action
         validation_policy={"restore_interfaces": True, "settling_seconds": 0},
     )
     assert job["status"] == "needs_review" and job["lock_held"]
-    gate = job["validation_gates"][-1]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="checked console",
-            action=action,
-        ),
-    )
-    if action == "retry":
-        console.state["interfaces"]["eth1"] = "up"
+    store.act(job["id"], "complete", "jason", "checked console")
     job = work(settings, store, console)
-    assert job["status"] in ("succeeded", "completed_with_warnings"), job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert console.calls.count("flash") == 1
 
 
@@ -259,12 +245,12 @@ def test_uncertain_flash_holds_lock_for_recovery(settings, store, image_file, fa
 def test_cancel_before_and_after_flash(settings, store, image_file):
     console = Console()
     created = store.submit(payload(image_file), "device:192.0.2.72", kind="opengear_upgrade")
-    console.on_upload = lambda: store.cancel(created["id"])
+    console.on_upload = lambda: store.act(created["id"], "cancel")
     job = work(settings, store, console)
     assert job["status"] == "cancelled" and "flash" not in console.calls
     console.on_upload = lambda: None
     created = store.submit(payload(image_file), "device:192.0.2.72", kind="opengear_upgrade")
-    console.on_install = lambda: store.cancel(created["id"])
+    console.on_install = lambda: store.act(created["id"], "cancel")
     job = work(settings, store, console)
     assert job["status"] == "recovery_required" and job["result"]["boot_verified"]
     assert console.calls.count("flash") == 1

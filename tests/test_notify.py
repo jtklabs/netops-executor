@@ -308,7 +308,7 @@ def test_failed_f5_report_says_what_to_do():
     assert "recovery required" in subject and "(to 17.5.1.10)" in subject
     assert text.splitlines()[3] == "NEEDS ATTENTION"
     assert "validation timed out" in text and "Last validation: ASM is not ready" in text
-    assert "POST /api/v1/jobs/job-1/resolve" in text
+    assert "POST /api/v1/jobs/job-1/complete, /fail or /cancel" in text
     assert "17.5.1.9 build 0.0.12 on HD1.2 → 17.5.1.10 (target, not reached)" in text
 
 

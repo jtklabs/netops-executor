@@ -38,9 +38,8 @@ def test_stale_worker_never_replays_and_can_be_explicitly_resolved(store):
         store.guard(j["id"], "dead")
     store.submit({"device": "lab"}, "device:lab")
     assert store.claim("next") is None
-    store.resolve(
-        j["id"], {"worker_stopped": True, "device_inspected": True, "note": "Inspected by operator"}
-    )
+    store.act(j["id"], "fail", "ops", "Inspected by operator")
+    assert store.get(j["id"])["status"] == "failed"
     assert store.claim("next") is not None
     with pytest.raises(LostOwnership):
         store.record(j["id"], "dead", "mutation")
@@ -104,20 +103,14 @@ def test_backup_auth_and_recovery_confirmation(settings):
     assert c.get(url + "/backup").status_code == 401
     c.headers["Authorization"] = "Bearer " + settings.token
     assert c.get(url + "/backup").status_code == 404
-    assert (
-        c.post(
-            url + "/resolve",
-            json={"worker_stopped": False, "device_inspected": True, "note": "Inspected device"},
-        ).status_code
-        == 422
-    )
-    assert (
-        c.post(
-            url + "/resolve",
-            json={"worker_stopped": True, "device_inspected": True, "note": "Inspected device"},
-        ).json()["status"]
-        == "resolved"
-    )
+    # Manually failing needs who and why; the failed job can still be closed out as completed.
+    assert c.post(url + "/fail", json={"operator": "jason", "reason": "no"}).status_code == 422
+    failed = c.post(url + "/fail", json={"operator": "jason", "reason": "Inspected device"}).json()
+    assert failed["status"] == "failed" and failed["result"]["operator_action"]["action"] == "fail"
+    assert c.post(url + "/cancel").status_code == 409
+    done = c.post(url + "/complete", json={"operator": "jason", "reason": "Finished by hand"}).json()
+    assert done["status"] == "manually_completed"
+    assert c.post(url + "/fail", json={"operator": "jason", "reason": "Changed my mind"}).status_code == 409
 
 
 def test_malicious_paths_and_fields_rejected(settings):
@@ -157,11 +150,10 @@ def test_failed_validation_fences_follow_on_jobs_but_allows_rollback(store):
     assert store.claim("next")["device"] == "peer"
 
 
-def test_locked_failed_job_can_be_resolved(store):
+def test_locked_failed_job_is_released_by_failing_it(store):
     job = store.submit({"device": "lab"}, "device:lab")
     store.claim("worker")
     store.finish(job["id"], "worker", "failed", retain_lock=True)
-    store.resolve(
-        job["id"], {"worker_stopped": True, "device_inspected": True, "note": "Inspected and repaired"}
-    )
+    store.act(job["id"], "fail", "ops", "Inspected and repaired")
     assert not store.get(job["id"])["lock_held"]
+    assert store.get(job["id"])["status"] == "failed"

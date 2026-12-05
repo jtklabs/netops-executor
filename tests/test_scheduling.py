@@ -12,7 +12,7 @@ from netops_executor import store as store_module
 from netops_executor.api import create_app
 from netops_executor.cli import parser
 from netops_executor.config import HTTPTarget
-from netops_executor.execution_models import Batch, ManualCompletion, ValidationDecision
+from netops_executor.execution_models import Batch
 from netops_executor.models import ScheduledRequest
 from netops_executor.store import Deferred, NeedsReview, Store
 
@@ -174,20 +174,10 @@ def test_validation_continuation_keeps_original_start_and_can_resume_after_deadl
     store.claim("worker")
     with pytest.raises(NeedsReview):
         store.open_gate(job["id"], "worker", "post_validation", {"critical": ["review"]}, {})
-    gate = store.get(job["id"])["validation_gates"][0]
     clock.now += 20
     store.reap(100)
     assert store.get(job["id"])["status"] == "needs_review"
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            action="accept",
-            gate_id=gate["id"],
-            validation_revision=1,
-            operator="operator",
-            reason="checked manually",
-        ),
-    )
+    store.act(job["id"], "complete", "operator", "checked manually")
     assert store.claim("resumed")["id"] == job["id"]
     assert store.get(job["id"])["started_at"] == NOW
     with pytest.raises(Deferred):
@@ -221,7 +211,7 @@ def test_upgrade_waves_keep_barriers_and_expired_items_need_manual_completion(st
     assert store.get(first["id"])["status"] == "running"
     store.finish(first["id"], "one", "succeeded")
     assert store.claim("two") is None
-    store.mark_done(second["id"], ManualCompletion(operator="operator", reason="skip expired unit"))
+    store.act(second["id"], "complete", "operator", "skip expired unit")
     assert store.claim("two")["device"] == "192.0.2.3"
 
 
@@ -344,7 +334,7 @@ def test_schedule_persists_across_store_restart_and_can_be_cancelled(store, cloc
     reopened = Store(store.path)
     assert reopened.get(job["id"])["start_at"] == stamp(10)
     assert reopened.claim("early") is None
-    reopened.cancel(job["id"])
+    reopened.act(job["id"], "cancel")
     clock.now += 31
     reopened.reap(100)
     assert reopened.claim("late") is None

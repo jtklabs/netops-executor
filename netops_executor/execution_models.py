@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from .models import JobRequest, Model, Name, Queue, ScheduledRequest
+from .models import JobRequest, Model, Name, ScheduledRequest
 from .panos_models import within_window
 from .platforms import DeviceType
 
@@ -107,18 +107,13 @@ class Batch(ScheduledRequest):
         return within_window(self, request)
 
 
-class ValidationDecision(Model):
-    action: Literal["accept", "retry"] = "accept"
-    gate_id: str
-    validation_revision: int = Field(ge=1)
+class OperatorAction(Model):
+    """Who manually completed or failed a job or batch, and why."""
+
     operator: str = Field(min_length=1, max_length=128)
     reason: str = Field(min_length=5, max_length=1000)
-    queue: Queue | None = Field(
-        default=None,
-        description="Worker queue the resumed job waits in. Omitted: the queue it was submitted to.",
-    )
 
 
-class ManualCompletion(Model):
-    operator: str = Field(min_length=1, max_length=128)
-    reason: str = Field(min_length=5, max_length=1000)
+class CancelAction(Model):
+    operator: str | None = Field(default=None, min_length=1, max_length=128)
+    reason: str | None = Field(default=None, max_length=1000)

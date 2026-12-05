@@ -233,10 +233,23 @@ def attention(job):
     result, items = job["result"], []
     if result.get("error"):
         items.append(str(result["error"]))
-    if job["status"] == "recovery_required":
+    if job["status"] in ("recovery_required", "needs_review"):
         items.append(
-            "The device may be part-way through a change. Check it, then record the outcome with "
-            f"POST /api/v1/jobs/{job['id']}/resolve."
+            (
+                "The device may be part-way through a change. Check it, then "
+                if job["status"] == "recovery_required"
+                else "Review the findings, then "
+            )
+            + f"manually complete, manually fail or cancel the job (POST /api/v1/jobs/{job['id']}/complete, /fail or /cancel)."
+        )
+    action = result.get("operator_action")
+    if action:
+        verb = {"complete": "Manually completed", "fail": "Manually failed", "cancel": "Cancelled"}[
+            action["action"]
+        ]
+        items.append(
+            f"{verb} by {action.get('operator') or 'an operator'}"
+            + (f": {action['reason']}" if action.get("reason") else "")
         )
     if result.get("cancelled_at"):
         items.append(f"Cancelled during {humanize(result['cancelled_at']).lower()}.")

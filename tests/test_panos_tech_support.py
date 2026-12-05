@@ -121,7 +121,7 @@ def test_a_firewall_without_a_credential_explains_what_to_set(settings, store, p
 def test_cancelling_while_the_file_is_generated_keeps_nothing(settings, store, panorama, api):
     panorama.add(FakeFirewall(SERIAL)).export_polls = 10
     queued = submit(api)
-    job = work(settings, store, during=lambda: store.cancel(queued["id"]))
+    job = work(settings, store, during=lambda: store.act(queued["id"], "cancel"))
     assert job["status"] == "cancelled" and not job["lock_held"]
     assert files(settings) == []
 

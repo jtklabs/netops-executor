@@ -12,7 +12,6 @@ from netops_executor import __version__
 from netops_executor import api as api_module
 from netops_executor.api import create_app
 from netops_executor.config import webhook_url
-from netops_executor.execution_models import ManualCompletion
 from netops_executor.store import Deferred, NeedsReview
 from netops_executor.webhooks import WebhookSender
 
@@ -90,7 +89,7 @@ def test_finished_job_is_posted_signed_with_its_record(store, sender, receiver):
 
 def test_signature_is_optional(hooked, store, sender, receiver):
     hooked.webhook_secret = None
-    store.cancel(ssh_job(store)["id"])
+    store.act(ssh_job(store)["id"], "cancel")
     assert sender.deliver_due(time.time() + 1) == 1
     [request] = receiver.requests
     assert request.headers["Authorization"] == "Bearer " + TOKEN
@@ -100,7 +99,7 @@ def test_signature_is_optional(hooked, store, sender, receiver):
 def finish_paths(store):
     """Each yields (job id, expected status) through a different code path."""
     queued = ssh_job(store)
-    store.cancel(queued["id"])
+    store.act(queued["id"], "cancel")
     yield queued["id"], "cancelled"
 
     late = ssh_job(store, latest_start_at="2000-01-01T00:00:00Z")
@@ -127,12 +126,12 @@ def finish_paths(store):
         db.execute("UPDATE jobs SET heartbeat=0 WHERE id IN (?,?)", (stuck["id"], fixed["id"]))
     store.reap(10)
     yield stuck["id"], "recovery_required"
-    # Resolved before its recovery_required delivery was sent: that delivery reports resolved.
-    store.resolve(fixed["id"], {"note": "worker stopped and device inspected"})
-    yield fixed["id"], "resolved"
+    # Failed by an operator before its recovery_required delivery was sent: that delivery reports failed.
+    store.act(fixed["id"], "fail", "op", "device inspected")
+    yield fixed["id"], "failed"
 
     skipped = store.submit({"device": "third"}, "device:third")
-    store.mark_done(skipped["id"], ManualCompletion(operator="op", reason="done by hand"))
+    store.act(skipped["id"], "complete", "op", "done by hand")
     yield skipped["id"], "manually_completed"
 
 
@@ -158,8 +157,8 @@ def test_starting_and_requeueing_send_nothing(store, sender):
 def test_unsent_delivery_takes_the_newer_status(store, sender, receiver):
     job = store.submit({"device": "lab"}, "device:lab")
     store.claim("w")
-    store.mark_done(job["id"], ManualCompletion(operator="op", reason="waive this run"))
-    # finish() writes succeeded, then the waiver turns it into manually_completed in one transaction.
+    store.act(job["id"], "complete", "op", "waive this run")
+    # finish() writes succeeded, then the operator's complete turns it into manually_completed.
     store.finish(job["id"], "w", "succeeded")
     assert [d["status"] for d in deliveries(store)] == ["manually_completed"]
     sender.deliver_due(time.time() + 1)
@@ -175,32 +174,32 @@ def test_change_after_an_attempt_queues_another_delivery(store, sender, receiver
     receiver.responses = [503]
     now = time.time() + 1
     assert sender.deliver_due(now) == 0
-    store.resolve(job["id"], {"note": "worker stopped and device inspected"})
+    store.act(job["id"], "fail", "op", "device inspected")
     assert [(d["status"], d["attempts"]) for d in deliveries(store)] == [
         ("recovery_required", 1),
-        ("resolved", 0),
+        ("failed", 0),
     ]
     assert sender.deliver_due(now + 6) == 2
     # Both report the job's current state; the retried one keeps its delivery ID.
     first, second = receiver.bodies()[1:]
     assert first["delivery_id"] == receiver.bodies()[0]["delivery_id"]
-    assert (first["status"], second["status"]) == ("recovery_required", "resolved")
-    assert first["job"]["status"] == second["job"]["status"] == "resolved"
+    assert (first["status"], second["status"]) == ("recovery_required", "failed")
+    assert first["job"]["status"] == second["job"]["status"] == "failed"
 
 
 def test_disabled_webhooks_queue_nothing_and_drop_pending(store, sender):
     ssh = ssh_job(store)
-    store.cancel(ssh["id"])
+    store.act(ssh["id"], "cancel")
     store.set_webhooks(False)
     assert deliveries(store) == []
-    store.cancel(ssh_job(store)["id"])
+    store.act(ssh_job(store)["id"], "cancel")
     assert deliveries(store) == []
 
 
 def test_failures_back_off_pause_and_give_up(store, sender, receiver):
     first, second = ssh_job(store), ssh_job(store)
-    store.cancel(first["id"])
-    store.cancel(second["id"])
+    store.act(first["id"], "cancel")
+    store.act(second["id"], "cancel")
     receiver.responses = [500, httpx.ConnectError("refused"), 200, 200]
     now = time.time() + 1
     assert sender.deliver_due(now) == 0
@@ -214,7 +213,7 @@ def test_failures_back_off_pause_and_give_up(store, sender, receiver):
     assert [d["state"] for d in deliveries(store)] == ["delivered", "delivered"]
 
     third = ssh_job(store)
-    store.cancel(third["id"])
+    store.act(third["id"], "cancel")
     clock = now + 100
     with store.connect() as db:
         # Shorten the 72-hour retry window.
@@ -253,8 +252,8 @@ def test_snmp_walk_includes_rows_up_to_the_limit(hooked, store, sender, receiver
 
 def test_unbuildable_payload_fails_that_delivery_only(store, sender, receiver, monkeypatch):
     broken, fine = ssh_job(store), ssh_job(store)
-    store.cancel(broken["id"])
-    store.cancel(fine["id"])
+    store.act(broken["id"], "cancel")
+    store.act(fine["id"], "cancel")
     real = sender.payload
     monkeypatch.setattr(
         sender,
@@ -267,7 +266,7 @@ def test_unbuildable_payload_fails_that_delivery_only(store, sender, receiver, m
 
 
 def test_old_records_are_purged(store, sender):
-    store.cancel(ssh_job(store)["id"])
+    store.act(ssh_job(store)["id"], "cancel")
     now = time.time() + 1
     sender.deliver_due(now)
     assert len(deliveries(store)) == 1
@@ -294,7 +293,7 @@ def test_api_status_test_and_retry(hooked, receiver):
     receiver.responses = [401]
     assert client.post("/api/v1/webhooks/test").json() == {"delivered": False, "error": "HTTP 401"}
     store = app.state.store
-    store.cancel(ssh_job(store)["id"])
+    store.act(ssh_job(store)["id"], "cancel")
     receiver.responses = [503]
     app.state.webhooks.deliver_due(time.time() + 1)
     status = client.get("/api/v1/webhooks").json()

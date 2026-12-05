@@ -102,7 +102,7 @@ def main():
                     print(f"  upload {d['percent']}% ({d['bytes']}/{d['total_bytes']})", file=sys.stderr)
             if args.cancel_after and uploading and time.monotonic() - uploading >= args.cancel_after:
                 print("  requesting cancellation", file=sys.stderr)
-                store.cancel(job["id"])
+                store.act(job["id"], "cancel")
                 uploading = None
 
     thread = threading.Thread(target=watch, daemon=True)

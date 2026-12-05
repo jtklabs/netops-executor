@@ -13,7 +13,6 @@ from test_ssh_wire import ssh_server
 from netops_executor.api import create_app
 from netops_executor.config import Device
 from netops_executor.credentials import Vault, digest_matches, secret_digest
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.password_devices import (
     AccountDevice,
     PasswordRejected,
@@ -195,30 +194,20 @@ def test_auth_validation_and_required_key_never_echo_password(settings, api):
     assert field["writeOnly"] and field["format"] == "password"
 
 
-@pytest.mark.parametrize("action", ["retry", "accept"])
-def test_auth_rejection_opens_gate_once_and_never_replays_change(settings, store, api, action):
+def test_auth_rejection_opens_gate_once_and_never_replays_change(settings, store, api):
     submit(api)
     account = Account()
     account.verify_error = PasswordRejected("authentication rejected")
     job = work(settings, store, account)
     assert job["status"] == "needs_review" and job["lock_held"]
     assert account.calls.count("verify") == 1 and not job["result"]["verified"]
-    gate = job["validation_gates"][-1]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            action=action,
-            operator="jason",
-            reason="checked account",
-        ),
-    )
+    store.act(job["id"], "complete", "jason", "checked account")
     account.verify_error = None
     job = work(settings, store, account)
-    assert job["status"] in ("succeeded", "completed_with_warnings") and not job["lock_held"]
+    assert job["status"] == "manually_completed" and not job["lock_held"]
     assert account.calls.count("apply") == account.calls.count("save") == 1
-    assert job["result"]["verified"] is (action == "retry")
+    # Manually completing accepts the rejection as reviewed; it does not claim verification.
+    assert job["result"]["verified"] is False
 
 
 def test_auth_rejection_with_fail_policy_is_not_retried(settings, store, api):
@@ -243,7 +232,7 @@ def test_network_verification_is_bounded_and_failure_keeps_reservation(settings,
 def test_cancel_after_change_still_saves_but_requires_recovery(settings, store, api):
     created = submit(api)
     account = Account()
-    account.on_apply = lambda: store.cancel(created["id"])
+    account.on_apply = lambda: store.act(created["id"], "cancel")
     job = work(settings, store, account)
     assert account.calls == ["preflight", "apply", "save"]
     assert job["status"] == "recovery_required" and job["result"]["saved"]
@@ -903,7 +892,7 @@ def test_job_password_is_purged_when_the_job_can_no_longer_resume(settings, stor
     assert work(settings, store, account)["status"] == "needs_review"
     # A review gate still needs the password for its verification continuation.
     assert vault.job_password(first["id"]) == PASSWORD
-    store.cancel(first["id"])
+    store.act(first["id"], "cancel")
     with store.connect() as db:
         secret, digest = db.execute(
             "SELECT secret,digest FROM job_secrets WHERE job=?", (first["id"],)

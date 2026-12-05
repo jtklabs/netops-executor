@@ -21,13 +21,13 @@ from .cipher_models import CipherScanRequest, CipherScanResult
 from .config import Settings, under
 from .credentials import Credential, Vault, digest_matches, secret_digest
 from .eos_models import EosBatch, EosUpgradeRequest
-from .execution_models import Batch, HTTPJob, ManualCompletion, SSHJob, ValidationDecision
+from .execution_models import Batch, CancelAction, HTTPJob, OperatorAction, SSHJob
 from .fortigate_models import FortigateBatch, FortigateUpgradeRequest
 from .ios_models import IosBatch, IosUpgradeRequest
 from .iosxe_config import compare as compare_configs
 from .iosxe_models import ConfigComparison, IosxeBatch, IosxeUpgradeRequest
 from .metrics import render_metrics
-from .models import Email, JobRequest, Model, Name, Queue, RecoveryResolution, RollbackRequest
+from .models import Email, JobRequest, Model, Name, Queue, RollbackRequest
 from .notify import EmailSender, Permanent
 from .opengear_models import OpengearBatch, OpengearUpgradeRequest
 from .panos_models import PanosAwsCheckRequest, PanosBatch, PanosTechSupportRequest, PanosUpgradeRequest
@@ -149,7 +149,13 @@ class BatchResponse(Model):
     ] = "upgrade"
     name: str
     notify_email: list[str] | None = None
-    status: Literal["completed", "needs_attention", "in_progress"]
+    status: Literal[
+        "completed", "needs_attention", "in_progress", "closing", "manually_completed", "failed", "cancelled"
+    ]
+    closed: dict | None = Field(
+        default=None,
+        description="The operator's complete, fail or cancel that closed the batch: who, why, when",
+    )
     device_count: int
     jobs: list[BatchItem]
     waves: list[dict]
@@ -257,10 +263,11 @@ class HeldDevice(Model):
     )
     gate: str | None = Field(default=None, description="Open review gate, for needs_review")
     detail: str = Field(description="What is happening and what releases the device")
-    action: Literal["review", "resolve"] | None = Field(
+    action: Literal["review", "recover"] | None = Field(
         default=None,
-        description="review: decide the validation gate (POST /api/v1/jobs/{id}/validation-decisions). "
-        "resolve: inspect the device, then release it (POST /api/v1/jobs/{id}/resolve).",
+        description="review: look at the validation findings, then complete, fail or cancel the job. "
+        "recover: inspect the device, then complete, fail or cancel the job "
+        "(POST /api/v1/jobs/{id}/complete, /fail or /cancel).",
     )
     blocking: list[QueuedActivity] = Field(
         description="Queued jobs that cannot start until this one releases its hold"
@@ -852,14 +859,52 @@ def create_app(settings=None):
     ):
         return store.events(job_id, after, limit)
 
-    @app.post("/api/v1/jobs/{job_id}/cancel", dependencies=authenticated, response_model=JobResponse)
-    def cancel(job_id: str):
-        store.get(job_id)
-        return store.cancel(job_id)
+    hold = ["Job and batch actions"]
+    action_help = (
+        "One of three operator actions, the same for every job kind and state an operator can act on "
+        "(queued, running, needs_review, recovery_required). A running job stops at its next safe "
+        "point; every action releases the device's reservation. The action is recorded in "
+        "result.operator_action and the job's events."
+    )
 
-    @app.post("/api/v1/jobs/{job_id}/resolve", dependencies=authenticated, response_model=JobResponse)
-    def resolve(job_id: str, resolution: RecoveryResolution):
-        return store.resolve(job_id, resolution.model_dump())
+    @app.post(
+        "/api/v1/jobs/{job_id}/complete",
+        dependencies=authenticated,
+        response_model=JobResponse,
+        tags=hold,
+        summary="Manually complete a job",
+        description=action_help
+        + " Held at a validation gate, the job accepts the findings, finishes its remaining steps "
+        "(saving the configuration, putting traffic back) and ends manually_completed; any later gate "
+        "is accepted the same way. Otherwise it ends manually_completed now. Also closes out a failed, "
+        "cancelled or expired job, so a batch wave can continue.",
+    )
+    def complete(job_id: str, request: OperatorAction):
+        return store.act(job_id, "complete", request.operator, request.reason)
+
+    @app.post(
+        "/api/v1/jobs/{job_id}/fail",
+        dependencies=authenticated,
+        response_model=JobResponse,
+        tags=hold,
+        summary="Manually fail a job",
+        description=action_help + " The job ends failed; the device is left as it is.",
+    )
+    def fail(job_id: str, request: OperatorAction):
+        return store.act(job_id, "fail", request.operator, request.reason)
+
+    @app.post(
+        "/api/v1/jobs/{job_id}/cancel",
+        dependencies=authenticated,
+        response_model=JobResponse,
+        tags=hold,
+        summary="Cancel a job",
+        description=action_help + " The job ends cancelled; the device is left as it is. operator and "
+        "reason are optional.",
+    )
+    def cancel(job_id: str, request: CancelAction | None = None):
+        request = request or CancelAction()
+        return store.act(job_id, "cancel", request.operator, request.reason)
 
     @app.post(
         "/api/v1/jobs/{job_id}/rollback",
@@ -1254,6 +1299,47 @@ def create_app(settings=None):
         store.reap(settings.stale_seconds)
         return published(store.batch(batch_id))
 
+    batch_help = (
+        "Every job in the batch that is queued after starting, running, held for review or in "
+        "recovery gets the same action; jobs that have not started are cancelled and never run; "
+        "finished jobs are left as they are. The batch then reports that outcome (closing while a "
+        "job it resumed finishes). Repeating the same action is harmless; a different one is refused."
+    )
+
+    @app.post(
+        "/api/v1/upgrade-batches/{batch_id}/complete",
+        dependencies=authenticated,
+        response_model=BatchResponse,
+        tags=hold,
+        summary="Manually complete a batch",
+        description=batch_help,
+    )
+    def complete_batch(batch_id: str, request: OperatorAction):
+        return published(store.batch_action(batch_id, "complete", request.operator, request.reason))
+
+    @app.post(
+        "/api/v1/upgrade-batches/{batch_id}/fail",
+        dependencies=authenticated,
+        response_model=BatchResponse,
+        tags=hold,
+        summary="Manually fail a batch",
+        description=batch_help,
+    )
+    def fail_batch(batch_id: str, request: OperatorAction):
+        return published(store.batch_action(batch_id, "fail", request.operator, request.reason))
+
+    @app.post(
+        "/api/v1/upgrade-batches/{batch_id}/cancel",
+        dependencies=authenticated,
+        response_model=BatchResponse,
+        tags=hold,
+        summary="Cancel a batch",
+        description=batch_help,
+    )
+    def cancel_batch(batch_id: str, request: CancelAction | None = None):
+        request = request or CancelAction()
+        return published(store.batch_action(batch_id, "cancel", request.operator, request.reason))
+
     panos_tags = ["PAN-OS upgrades"]
 
     @app.post(
@@ -1627,18 +1713,6 @@ def create_app(settings=None):
     )
     def iosxe_config_compare(request: ConfigComparison) -> dict:
         return compare_configs(request.before, request.after, request.config_policy)
-
-    @app.post("/api/v1/jobs/{job_id}/validation-decisions", dependencies=authenticated, status_code=202)
-    def decision(
-        job_id: str,
-        request: ValidationDecision,
-        idempotency_key: Annotated[str | None, Header(min_length=1, max_length=160)] = None,
-    ):
-        return store.decide(job_id, request, idempotency_key)
-
-    @app.post("/api/v1/jobs/{job_id}/mark-done", dependencies=authenticated, response_model=JobResponse)
-    def mark_done(job_id: str, request: ManualCompletion):
-        return store.mark_done(job_id, request)
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")

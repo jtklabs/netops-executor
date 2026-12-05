@@ -145,7 +145,7 @@ def test_recovery_resolution_does_not_count_a_job_twice_and_unstarted_jobs_have_
     with store.connect() as db:
         db.execute("UPDATE jobs SET status='resolved',updated=? WHERE id=?", (1020, first["id"]))
     second = store.submit({"device": "other"}, "second", kind="ssh")
-    store.cancel(second["id"])
+    store.act(second["id"], "cancel")
     observations = samples(store, settings)
     assert value(observations, "netops_jobs_completed_total", result="fail") == 1
     assert value(observations, "netops_jobs_completed_total", result="resolved") == 0
@@ -211,26 +211,15 @@ def test_rollup_keeps_totals_and_merges_jobs_finished_after_it(settings, store, 
     assert value(observations, "netops_job_duration_seconds_sum", job_type="ssh") == 30
 
 
-def test_job_resumed_after_review_waits_from_the_decision(settings, store, clock):
-    from netops_executor.execution_models import ValidationDecision
+def test_job_resumed_after_review_waits_from_the_manual_complete(settings, store, clock):
     from netops_executor.store import NeedsReview
 
     job = store.submit({"device": "lab", "queue": "upgrade"}, "review", kind="upgrade")
     store.claim("worker")
     with pytest.raises(NeedsReview):
         store.open_gate(job["id"], "worker", "post_validation", {}, {})
-    gate = store.get(job["id"])["validation_gates"][-1]
     clock[0] = 15400  # four hours later, an operator approves the gate
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            action="accept",
-            operator="jason",
-            reason="checked manually",
-        ),
-    )
+    store.act(job["id"], "complete", "jason", "checked manually")
     assert value(samples(store, settings), "netops_queue_oldest_due_wait_seconds", queue="upgrade") == 0
 
 

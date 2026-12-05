@@ -943,36 +943,25 @@ class Runner:
         self.checkpoint()
         decision = self.store.apply_decision(self.job["id"], self.worker)
         before_review = decision and decision["phase"] == "admin_password_before"
-        if decision and decision["decision"]["action"] == "accept":
+        if decision:
+            # Manually completed at a gate: accept its findings and finish the remaining steps.
             self.result.setdefault("manual_validations", []).append(decision["decision"])
             self.event("manual_validation_applied", gate_id=decision["id"])
         if decision and not before_review:
             r.target_volume = self.result.get("target_volume")
-            baseline = self.result["pre_validation"]
-            if decision["phase"] == "admin_password_after":
-                if decision["decision"]["action"] == "retry":
-                    self.check_admin_password(r, "after")
-            elif decision["phase"] == "post_validation":
-                if decision["decision"]["action"] == "retry":
-                    self.postvalidate(baseline, r)
+            if decision["phase"] == "post_validation":
                 if r.reboot:
                     self.complete_upgrade(r)
                 else:
                     self.check_admin_password(r, "after")
             elif decision["phase"] == "post_restore_snapshot":
-                if decision["decision"]["action"] == "retry":
-                    self.capture_restored()
                 self.waf_requests(r)
                 self.sync_pair(r)
                 self.check_admin_password(r, "after")
             elif decision["phase"] == "waf_requests":
-                if decision["decision"]["action"] == "retry":
-                    self.waf_requests(r)
                 self.sync_pair(r)
                 self.check_admin_password(r, "after")
             elif decision["phase"] == "config_sync":
-                if decision["decision"]["action"] == "retry":
-                    self.sync_pair(r)
                 self.check_admin_password(r, "after")
             return
         self.result["plan"] = r.plan()
@@ -1006,7 +995,7 @@ class Runner:
             if r.install:
                 self.base_images(r)
             self.ha_health(r, before=True)
-        if not (before_review and decision["decision"]["action"] == "accept"):
+        if not before_review:
             self.check_admin_password(r, "before")
         if r.drain and not self.topology["cluster"]:
             self.device.check_drain()
@@ -1061,10 +1050,7 @@ class Runner:
         self.result["target_volume"] = saved["volume"]
         decision = self.store.apply_decision(self.job["id"], self.worker)
         if decision:
-            if decision["decision"]["action"] == "retry":
-                self.postvalidate(baseline, r)
-            else:
-                self.result.setdefault("manual_validations", []).append(decision["decision"])
+            self.result.setdefault("manual_validations", []).append(decision["decision"])
             self.restore_addresses()
             return
         current = self.device.active()

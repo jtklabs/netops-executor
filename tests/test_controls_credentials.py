@@ -10,8 +10,8 @@ from test_engine import execute, reboot_options
 from netops_executor.api import create_app
 from netops_executor.credentials import AuthenticationRejected, Credential, Selector, Vault, initialize_key
 from netops_executor.engine import Runner
-from netops_executor.execution_models import Batch, ManualCompletion, ValidationDecision
-from netops_executor.store import Conflict
+from netops_executor.execution_models import Batch
+from netops_executor.store import CancelRequested, Conflict, NeedsReview
 
 
 def vault_for(settings, store):
@@ -158,30 +158,104 @@ def test_wave_barrier_and_concurrent_claims(store):
     third = store.claim("third")
     store.finish(third["id"], "third", "failed")
     assert store.claim("blocked") is None
-    store.mark_done(third["id"], ManualCompletion(operator="jason", reason="inspected device"))
+    # Manually completing the failed device lets the next wave start.
+    store.act(third["id"], "complete", "jason", "inspected device")
     fourth = store.claim("fourth")
     assert fourth["device"] == "192.0.2.4"
     store.finish(fourth["id"], "fourth", "succeeded")
     assert store.batch(result["id"])["status"] == "completed"
 
 
-def test_mark_done_running_waits_for_worker_and_preserves_fence(store):
+@pytest.mark.parametrize(
+    "action,reported,final",
+    [
+        ("complete", "recovery_required", "manually_completed"),
+        ("fail", "recovery_required", "failed"),
+        ("cancel", "cancelled", "cancelled"),
+        ("cancel", "failed", "cancelled"),
+    ],
+)
+def test_an_action_on_a_running_job_waits_for_the_worker_then_releases(store, action, reported, final):
     j = store.submit({"device": "one"}, "one")
     store.claim("w")
     store.reserve(j["id"], "w", ["cluster"])
-    assert (
-        store.mark_done(j["id"], ManualCompletion(operator="jason", reason="manual inspection"))["status"]
-        == "running"
-    )
+    assert store.act(j["id"], action, "jason", "manual inspection")["status"] == "running"
+    with pytest.raises(CancelRequested):
+        store.checkpoint(j["id"], "w")
+    # Complete and fail are the operator's verdict, whatever the worker reports when it stops.
+    store.finish(j["id"], "w", reported)
+    job = store.get(j["id"])
+    assert job["status"] == final and not job["lock_held"]
+    assert job["result"]["operator_action"]["action"] == action
+    assert store.submit({"device": "one"}, "one") and store.claim("next")
+
+
+def test_a_cancel_that_leaves_the_device_mid_change_keeps_it_held(store):
+    j = store.submit({"device": "one"}, "one")
+    store.claim("w")
+    store.act(j["id"], "cancel", "jason", "stop the change")
+    # The worker stopped after a reboot it could not verify: the device stays held for inspection.
     store.finish(j["id"], "w", "recovery_required")
-    assert store.get(j["id"])["status"] == "manually_completed"
-    assert store.get(j["id"])["lock_held"]
-    store.resolve(j["id"], {"worker_stopped": True, "device_inspected": True, "note": "inspected safely"})
-    assert store.get(j["id"])["status"] == "manually_completed"
-    assert not store.get(j["id"])["lock_held"]
+    job = store.get(j["id"])
+    assert job["status"] == "recovery_required" and job["lock_held"]
+    assert job["result"]["operator_action"]["action"] == "cancel"
+    store.submit({"device": "one"}, "one")
+    assert store.claim("next") is None
+    job = store.act(j["id"], "fail", "jason", "inspected, left on the old image")
+    assert job["status"] == "failed" and not job["lock_held"]
+    assert store.claim("next")
 
 
-def test_validation_accept_resumes_without_reboot_or_install(settings, store):
+@pytest.mark.parametrize(
+    "status,action,final",
+    [
+        ("recovery_required", "complete", "manually_completed"),
+        ("recovery_required", "fail", "failed"),
+        ("recovery_required", "cancel", "cancelled"),
+        ("failed", "complete", "manually_completed"),
+        ("queued", "fail", "failed"),
+    ],
+)
+def test_an_action_on_a_stopped_job_ends_it_now_and_releases(store, status, action, final):
+    j = store.submit({"device": "one"}, "one")
+    store.claim("w")
+    store.reserve(j["id"], "w", ["cluster"])
+    if status != "queued":
+        store.finish(j["id"], "w", status)
+    else:
+        with store.connect() as db:
+            db.execute("UPDATE jobs SET status='queued',worker=NULL WHERE id=?", (j["id"],))
+    job = store.act(j["id"], action, "jason", "inspected the device")
+    assert job["status"] == final and not job["lock_held"]
+    assert job["result"]["operator_action"] | {"at": None} == {
+        "action": action,
+        "operator": "jason",
+        "reason": "inspected the device",
+        "status_before": status,
+        "at": None,
+    }
+    assert any(e["step"] == "operator_action" for e in store.events(j["id"]))
+
+
+def test_finished_jobs_refuse_actions_and_cancel_needs_no_reason(store):
+    j = store.submit({"device": "one"}, "one")
+    store.claim("w")
+    store.finish(j["id"], "w", "succeeded")
+    for action in ("complete", "fail", "cancel"):
+        with pytest.raises(Conflict):
+            store.act(j["id"], action, "jason", "too late now")
+    queued = store.submit({"device": "two"}, "two")
+    assert store.act(queued["id"], "cancel")["status"] == "cancelled"
+    with pytest.raises(Conflict, match="not cancellable"):
+        store.act(queued["id"], "cancel")
+    # A failed job stays failed when failed again.
+    failed = store.submit({"device": "three"}, "three")
+    store.claim("w3")
+    store.finish(failed["id"], "w3", "failed")
+    assert store.act(failed["id"], "fail", "jason", "confirming failure")["status"] == "failed"
+
+
+def test_completing_at_a_gate_finishes_the_remaining_steps_without_reboot_or_install(settings, store):
     fake = FakeDevice()
     original = fake.reboot
 
@@ -193,49 +267,32 @@ def test_validation_accept_resumes_without_reboot_or_install(settings, store):
     job, fake = execute(settings, store, reboot_options(drain=True, validation_timeout=0), fake)
     assert job["status"] == "needs_review", job
     assert not fake.addresses["/Common/192.0.2.20"]
-    gate = job["validation_gates"][-1]
-    decision = ValidationDecision(
-        action="accept",
-        gate_id=gate["id"],
-        validation_revision=gate["revision"],
-        operator="jason",
-        reason="verified manually",
-    )
-    assert store.decide(job["id"], decision)["state"] == "pending"
-    assert store.decide(job["id"], decision)["state"] == "pending"
+    assert store.act(job["id"], "complete", "jason", "verified manually")["status"] == "queued"
+    # A second click while it resumes changes nothing.
+    assert store.act(job["id"], "complete", "jason", "verified manually")["status"] == "queued"
     clock = Clock()
     runner = Runner(settings, store, store.claim("continue"), "continue", fake, clock.sleep, clock.clock)
     runner.run()
-    assert store.get(job["id"])["status"] == "completed_with_warnings"
+    done = store.get(job["id"])
+    assert done["status"] == "manually_completed" and not done["lock_held"]
     assert fake.reboots == ["HD1.2"]
+    # The remaining step put the drained address back.
     assert fake.addresses["/Common/192.0.2.20"]
-    assert store.decide(job["id"], decision)["state"] == "applied"
-    with pytest.raises(Conflict):
-        store.decide(job["id"], decision.model_copy(update={"validation_revision": 2}))
+    assert done["result"]["manual_validations"][0]["operator"] == "jason"
 
 
-def test_validation_retry_is_bounded_and_new_revision(settings, store):
+@pytest.mark.parametrize("action,final", [("fail", "failed"), ("cancel", "cancelled")])
+def test_failing_or_cancelling_at_a_gate_ends_now_and_leaves_the_device(settings, store, action, final):
     fake = FakeDevice()
     fake.snap["asm_ready"] = False
-    job, _ = execute(settings, store, {"validation_timeout": 0}, fake)
+    job, fake = execute(settings, store, reboot_options(drain=True, validation_timeout=0), fake)
     assert job["status"] == "needs_review"
-    gate = job["validation_gates"][-1]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            action="retry",
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="retry health now",
-        ),
-    )
-    clock = Clock()
-    Runner(settings, store, store.claim("next"), "next", fake, clock.sleep, clock.clock).run()
-    updated = store.get(job["id"])
-    assert updated["status"] == "needs_review"
-    assert updated["validation_gates"][-1]["revision"] == 2
-    assert not fake.reboots
+    done = store.act(job["id"], action, "jason", "device is not healthy")
+    assert done["status"] == final and not done["lock_held"]
+    assert done["validation_gates"][-1]["state"] == "closed"
+    # Traffic stays drained: nothing more is done to a device that failed validation.
+    assert not fake.addresses["/Common/192.0.2.20"]
+    assert store.claim("nobody") is None
 
 
 def test_volume_auto_select_and_always_copy(settings, store, image):
@@ -268,7 +325,7 @@ def test_cancel_after_install_waits_and_never_reboots(settings, store, image):
     def install(*args):
         original(*args)
         job = store.list()[0]
-        store.cancel(job["id"])
+        store.act(job["id"], "cancel")
 
     fake.install = install
     job, _ = execute(settings, store, reboot_options(install=True, images=[image]), fake)
@@ -312,3 +369,104 @@ def test_legacy_device_reservations_survive_api_upgrade(settings, store):
     peer = store.submit({"device": "peer"}, "device:peer")
     store.claim("peer")
     assert not store.reserve(peer["id"], "peer", ["ha:pair", "device:lab", "device:peer"])
+
+
+def waves(store, name):
+    batch = Batch(
+        name=name,
+        waves=[
+            {"wave": 1, "upgrade_at_a_time": 2, "ips": ["192.0.2.1", "192.0.2.2", "192.0.2.3"]},
+            {"wave": 2, "upgrade_at_a_time": 1, "ips": ["192.0.2.4"]},
+        ],
+    )
+    result = store.create_batch(batch, name, lambda ip: "endpoint:" + ip)
+    held, running = store.claim("w1"), store.claim("w2")
+    with pytest.raises(NeedsReview):
+        store.open_gate(held["id"], "w1", "post_validation", {"critical": ["review"]}, {})
+    return result["id"], held, running
+
+
+def test_failing_a_batch_fails_started_jobs_and_cancels_the_rest(store):
+    batch, held, running = waves(store, "fail")
+    closed = store.batch_action(batch, "fail", "jason", "maintenance window over")
+    statuses = [j["status"] for j in closed["jobs"]]
+    # The running job stops at its next safe point; nothing else will run.
+    assert statuses == ["failed", "running", "cancelled", "cancelled"]
+    assert closed["status"] == "closing"
+    assert closed["closed"] | {"at": None} == {
+        "action": "fail",
+        "operator": "jason",
+        "reason": "maintenance window over",
+        "at": None,
+    }
+    assert store.claim("idle") is None
+    with pytest.raises(CancelRequested):
+        store.checkpoint(running["id"], "w2")
+    store.finish(running["id"], "w2", "succeeded")
+    done = store.batch(batch)
+    assert done["status"] == "failed"
+    assert [j["status"] for j in done["jobs"]] == ["failed", "failed", "cancelled", "cancelled"]
+    assert all(not store.get(j["id"])["lock_held"] for j in done["jobs"])
+    # Repeating the same action is harmless; a different one is refused.
+    assert store.batch_action(batch, "fail", "jason", "maintenance window over")["status"] == "failed"
+    with pytest.raises(Conflict, match="already closed with fail"):
+        store.batch_action(batch, "complete", "jason", "changed my mind")
+
+
+def test_completing_a_batch_finishes_held_jobs_and_cancels_the_rest(store):
+    batch, held, running = waves(store, "complete")
+    closed = store.batch_action(batch, "complete", "jason", "verified by hand")
+    assert [j["status"] for j in closed["jobs"]] == ["queued", "running", "cancelled", "cancelled"]
+    assert closed["status"] == "closing"
+    # The held job resumes to finish its remaining steps; the running one finishes as completed.
+    resumed = store.claim("w3")
+    assert resumed["id"] == held["id"]
+    store.finish(running["id"], "w2", "recovery_required")
+    store.finish(resumed["id"], "w3", "completed_with_warnings")
+    done = store.batch(batch)
+    assert done["status"] == "manually_completed"
+    assert [j["status"] for j in done["jobs"]] == [
+        "manually_completed",
+        "manually_completed",
+        "cancelled",
+        "cancelled",
+    ]
+    assert store.claim("idle") is None
+
+
+def test_batch_actions_over_the_api(settings):
+    app = create_app(settings)
+    c = TestClient(app)
+    c.headers["Authorization"] = "Bearer " + settings.token
+    batch, held, running = waves(app.state.store, "api")
+    url = "/api/v1/upgrade-batches/" + batch
+    assert c.post(url + "/fail", json={"operator": "jason"}).status_code == 422
+    assert c.post("/api/v1/upgrade-batches/missing/cancel").status_code == 404
+    response = c.post(url + "/cancel")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "closing" and body["closed"]["action"] == "cancel"
+    assert [j["status"] for j in body["jobs"]] == ["cancelled", "running", "cancelled", "cancelled"]
+    assert c.post(url + "/complete", json={"operator": "jason", "reason": "too late"}).status_code == 409
+    app.state.store.finish(running["id"], "w2", "failed")
+    assert c.get(url).json()["status"] == "cancelled"
+
+
+def test_a_manually_completed_job_accepts_its_later_gates_too(store):
+    job = store.submit({"device": "one"}, "one")
+    store.claim("w1")
+    with pytest.raises(NeedsReview):
+        store.open_gate(job["id"], "w1", "validate_system", {"critical": ["reload reason"]}, {})
+    store.act(job["id"], "complete", "jason", "checked by hand")
+    store.claim("w2")
+    with pytest.raises(NeedsReview):
+        store.open_gate(job["id"], "w2", "validate_traffic", {"critical": ["LLDP neighbor missing"]}, {})
+    resumed = store.get(job["id"])
+    assert resumed["status"] == "queued"
+    assert [g["state"] for g in resumed["validation_gates"]] == ["pending", "pending"]
+    assert any(
+        e["step"] == "validation_gate_accepted" and e["data"]["automatic"] for e in store.events(job["id"])
+    )
+    store.claim("w3")
+    store.finish(job["id"], "w3", "completed_with_warnings")
+    assert store.get(job["id"])["status"] == "manually_completed"

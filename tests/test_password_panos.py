@@ -235,22 +235,14 @@ def test_panos_runner_reserves_serial_and_does_not_replay_after_review(settings,
             db.execute("SELECT job FROM resources WHERE key=?", ("panos:" + SERIAL,)).fetchone()[0]
             == job["id"]
         )
-    gate = job["validation_gates"][-1]
-    from netops_executor.execution_models import ValidationDecision
-
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            action="retry",
-            operator="jason",
-            reason="ready",
-        ),
-    )
+    # Manually completing accepts the findings: the job finishes without replaying the change.
+    store.act(job["id"], "complete", "jason", "ready")
     device.verify = lambda: None
     job = work(settings, store, device)
-    assert job["status"] == "succeeded"
+    assert job["status"] == "manually_completed"
+    assert job["result"]["operator_action"]["operator"] == "jason"
+    with store.connect() as db:
+        assert db.execute("SELECT 1 FROM resources WHERE key=?", ("panos:" + SERIAL,)).fetchone() is None
     assert backend.calls.count("set_password") == backend.calls.count("commit") == 1
     assert PASSWORD not in json.dumps(job)
 

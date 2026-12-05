@@ -127,7 +127,7 @@ def test_nothing_to_wait_for_without_a_change(settings, store, panorama, options
 def test_cancelling_during_the_wait_ends_it_and_keeps_the_outcome(settings, store, panorama):
     panorama.add(FakeFirewall("0079510001"))
     job = submit(store, "0079510001", tech_support=False)
-    job, clock = work(settings, store, during=lambda: store.cancel(job["id"]))
+    job, clock = work(settings, store, during=lambda: store.act(job["id"], "cancel"))
     assert job["status"] == "succeeded", job["result"]
     assert job["result"]["stabilization"]["cut_short"] == "cancel requested"
     assert job["result"]["validated_version"] == TARGET and clock.waited < 120

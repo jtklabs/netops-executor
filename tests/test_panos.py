@@ -13,7 +13,6 @@ from netops_executor import panos
 from netops_executor.api import create_app
 from netops_executor.config import HTTPTarget
 from netops_executor.credentials import Credential, Vault
-from netops_executor.execution_models import ValidationDecision
 from netops_executor.panos_engine import PanosRunner, compare
 from netops_executor.panos_models import PanosBatch, PanosUpgradeRequest, PanosValidationPolicy
 
@@ -504,18 +503,8 @@ def run(settings, store, serial, **options):
     return work(settings, store)
 
 
-def decide(store, job, action="accept"):
-    gate = job["validation_gates"][-1]
-    store.decide(
-        job["id"],
-        ValidationDecision(
-            action=action,
-            gate_id=gate["id"],
-            validation_revision=gate["revision"],
-            operator="jason",
-            reason="Checked by the operator",
-        ),
-    )
+def decide(store, job):
+    store.act(job["id"], "complete", "jason", "Checked by the operator")
 
 
 def pair(panorama, mode="Active-Passive", **options):
@@ -668,7 +657,7 @@ def test_unrestored_bgp_opens_gate_and_accept_continues_without_replay(settings,
     writes = list(fw.writes)
     decide(store, job)
     job = work(settings, store)
-    assert job["status"] == "completed_with_warnings", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert job["result"]["manual_validations"][0]["phase"] == "validate_traffic:0079510001"
     assert fw.writes == writes and not job["lock_held"]
 
@@ -746,9 +735,9 @@ def test_member_failing_validation_in_service_is_suspended_before_review(setting
     assert b.writes == ["suspend", "install " + TARGET, "restart", "suspend"]
     assert a.pair.state == {a.serial: "active", b.serial: "suspended"}
     b.handle = original
-    decide(store, job, "retry")
+    decide(store, job)
     job = work(settings, store)
-    assert job["status"] == "succeeded", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert b.writes[-1] == "functional"
 
 
@@ -762,11 +751,11 @@ def test_failed_handoff_returns_traffic_to_the_original_active(settings, store, 
     assert a.pair.state == {a.serial: "active", b.serial: "suspended"}
     assert a.version == "10.2.9-h1" and "install " + TARGET not in a.writes
     b.bgp_after_upgrade = None
-    decide(store, job, "retry")
+    decide(store, job)
     job = work(settings, store)
-    assert job["status"] == "succeeded", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert a.version == b.version == TARGET
-    # Upgrade, failback suspend, then the retry returns it to service before handing off again.
+    # Upgrade, failback suspend, then the manual complete returns it to service and hands off again.
     assert b.writes == ["suspend", "install " + TARGET, "restart", "functional", "suspend", "functional"]
     assert a.writes.count("suspend") == 2
 
@@ -834,7 +823,7 @@ def test_cancel_during_download_stops_before_install(settings, store, panorama):
     fw = panorama.add(FakeFirewall("0079510001"))
     fw.internet, fw.download_polls = True, 5
     job = submit(store, fw.serial, software_source="update_server", tech_support=False)
-    fw.on_download = lambda: store.cancel(job["id"])
+    fw.on_download = lambda: store.act(job["id"], "cancel")
     job = work(settings, store)
     assert job["status"] == "cancelled"
     assert fw.installed is None and not job["lock_held"]
@@ -1047,9 +1036,9 @@ def test_unvalidated_upgrade_keeps_the_f5_drained(settings, store, panorama):
     assert job["status"] == "needs_review" and job["lock_held"]
     assert f5.addresses["/Common/192.0.2.20"] is False
     fw.bgp_after_upgrade = None
-    decide(store, job, "retry")
+    decide(store, job)
     job = work(settings, store, f5=f5)
-    assert job["status"] == "succeeded", job["result"]
+    assert job["status"] == "manually_completed", job["result"]
     assert f5.addresses["/Common/192.0.2.20"] is True
     other = panorama.add(FakeFirewall("0079510003"))
     other.boot_polls = 10**6

@@ -291,6 +291,22 @@
           <pre id="json-result"></pre>
           <h3>Batches</h3>
           <div id="batches"></div>
+          <form id="batch-controls" hidden>
+            <p id="batch-summary"></p>
+            <div class="pair">
+              <label>Operator <input id="batch-operator" /></label>
+              <label>Reason <input id="batch-reason" minlength="5" /></label>
+            </div>
+            <div class="actions">
+              <button type="button" id="batch-complete">Manually complete batch</button
+              ><button type="button" id="batch-fail">Manually fail batch</button
+              ><button type="button" id="batch-cancel">Cancel batch</button>
+            </div>
+            <p class="hint">
+              Held, running and stuck jobs get the action; jobs that have not
+              started are cancelled; finished jobs are left as they are.
+            </p>
+          </form>
           <pre id="batch-report"></pre>
           <details>
             <summary>Workers and credential profiles</summary>
@@ -302,8 +318,7 @@
           <div class="heading">
             <h2 id="detail-title">Job</h2>
             <div class="actions">
-              <button id="cancel">Request cancellation</button
-              ><button id="rollback">Roll back to previous volume</button
+              <button id="rollback">Roll back to previous volume</button
               ><button id="backup">Download UCS</button>
             </div>
           </div>
@@ -311,26 +326,19 @@
           <p id="credential-summary"></p>
           <form id="operator-controls">
             <div class="pair">
-              <label>Operator <input id="operator" required /></label>
-              <label>Reason <input id="reason" required minlength="5" /></label>
+              <label>Operator <input id="operator" /></label>
+              <label>Reason <input id="reason" minlength="5" /></label>
             </div>
             <p id="gate-summary"></p>
             <div class="actions">
-              <button type="button" id="accept-validation">
-                Accept validation
-              </button>
-              <button type="button" id="retry-validation">
-                Retry validation
-              </button>
-              <button type="button" id="mark-done">Mark item done</button>
+              <button type="button" id="complete">Manually complete</button
+              ><button type="button" id="fail">Manually fail</button
+              ><button type="button" id="cancel">Cancel</button>
             </div>
             <label
-              ><input type="checkbox" id="worker-stopped" /> I have stopped the
-              previous worker and inspected the device</label
+              ><input type="checkbox" id="worker-stopped" /> For a rollback of a
+              job in recovery: I have stopped its worker</label
             >
-            <button type="button" id="resolve">
-              Release recovery reservation
-            </button>
           </form>
           <div id="counts"></div>
           <h3>Execution events</h3>
@@ -340,9 +348,11 @@
             <pre id="report"></pre>
           </details>
           <p class="hint">
-            Recovery required means the device remains locked. Stop the owning
-            worker, inspect the device and restore any drained addresses before
-            using the API recovery resolution endpoint.
+            Held for review: Manually complete accepts the findings and lets the
+            job finish its remaining steps. Otherwise all three actions stop the
+            job where it is (at its next safe point if it is running) and release
+            the device. A cancel that leaves the device part-way through a change
+            keeps it held in recovery until you complete or fail the job.
           </p>
         </section>
       </div>

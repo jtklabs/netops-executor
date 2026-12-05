@@ -72,18 +72,14 @@ def parser():
     request.add_argument("--idempotency-key")
     batch = commands.add_parser("batch")
     batch.add_argument("id")
-    for action in ("validation", "mark-done"):
+    for action in ("complete", "fail", "cancel"):
+        # The three operator actions, for a job or (--batch) a whole batch.
         control = commands.add_parser(action)
         control.add_argument("id")
-        control.add_argument("--operator", required=True)
-        control.add_argument("--reason", required=True)
-        if action == "validation":
-            control.add_argument("--action", choices=["accept", "retry"], required=True)
-            control.add_argument("--gate-id", required=True)
-            control.add_argument("--revision", type=int, required=True)
-            control.add_argument("--queue", choices=QUEUES, help="Queue the resumed job waits in")
-            control.add_argument("--idempotency-key")
-    for command in ("job", "events", "cancel", "rollback", "resolve"):
+        control.add_argument("--batch", action="store_true", help="id is a batch")
+        control.add_argument("--operator", required=action != "cancel")
+        control.add_argument("--reason", required=action != "cancel")
+    for command in ("job", "events", "rollback"):
         sub = commands.add_parser(command)
         sub.add_argument("id")
         if command == "rollback":
@@ -92,10 +88,6 @@ def parser():
             sub.add_argument("--start-at")
             sub.add_argument("--latest-start-at")
             sub.add_argument("--queue", choices=QUEUES)
-        if command == "resolve":
-            sub.add_argument("--worker-stopped", required=True, action="store_true")
-            sub.add_argument("--device-inspected", required=True, action="store_true")
-            sub.add_argument("--note", required=True)
     for command in ("plan", "submit"):
         sub = commands.add_parser(command)
         sub.add_argument("--device", required=True)
@@ -222,37 +214,23 @@ def main():
             method, body, path = "POST", {}, "/api/v1/credentials/rotate"
         elif args.command == "batch":
             path = "/api/v1/upgrade-batches/" + args.id
-        elif args.command in ("validation", "mark-done"):
+        elif args.command in ("complete", "fail", "cancel"):
             method = "POST"
-            body = {"operator": args.operator, "reason": args.reason}
-            path = (
-                "/api/v1/jobs/"
-                + args.id
-                + "/"
-                + ("validation-decisions" if args.command == "validation" else "mark-done")
-            )
-            if args.command == "validation":
-                body.update(action=args.action, gate_id=args.gate_id, validation_revision=args.revision)
-                if args.queue:
-                    body["queue"] = args.queue
+            body = {k: v for k, v in (("operator", args.operator), ("reason", args.reason)) if v}
+            kind = "upgrade-batches/" if args.batch else "jobs/"
+            path = "/api/v1/" + kind + args.id + "/" + args.command
         elif args.command == "job":
             path = "/api/v1/jobs/" + args.id
-        elif args.command in ("events", "rollback", "cancel", "resolve"):
+        elif args.command in ("events", "rollback"):
             path = "/api/v1/jobs/" + args.id + "/" + args.command
             if args.command != "events":
                 method, body = "POST", {}
             if args.command == "rollback":
                 body["worker_stopped"] = args.worker_stopped
                 body.update(start_at=args.start_at, latest_start_at=args.latest_start_at, queue=args.queue)
-            if args.command == "resolve":
-                body = {
-                    "worker_stopped": args.worker_stopped,
-                    "device_inspected": args.device_inspected,
-                    "note": args.note,
-                }
         if (
             method == "POST"
-            and args.command in ("submit", "rollback", "request", "validation")
+            and args.command in ("submit", "rollback", "request")
             and not (args.command == "request" and args.kind == "iosxe-config-compare")
         ):
             key = args.idempotency_key or str(uuid.uuid4())
